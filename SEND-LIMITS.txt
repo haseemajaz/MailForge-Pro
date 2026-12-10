@@ -1,0 +1,25 @@
+MailForge Pro by Tetra Technology - Official Send Limits
+Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
+=========================================================
+The app enforces these caps per server, on a rolling 24-hour window.
+When a server hits its cap it is skipped, the sender rotates to the
+next server, and the campaign auto-pauses when the whole pool is capped.
+If your provider approves a higher quota, override the cap per-server.
+
+Provider tier                  Daily cap        Rate / per-message
+-----------------------------  ---------------  --------------------
+Gmail (free)                   500 / day        500 recipients / message
+Google Workspace               2,000 / day      2,000 recipients / message
+Google Workspace (trial)       500 / day        500 recipients / message
+Outlook.com                    5,000 / day      recipients / day
+Microsoft 365 / Outlook        10,000 / day     30 messages / minute
+Amazon SES (sandbox)           200 / day        1 / second, 50 / message
+Amazon SES (production)        per-account      50 recipients / message
+SendGrid (free trial)          100 / day        60-day trial
+SendGrid (paid)                per-plan         enter your plan cap
+Mailgun (free)                 100 / day        -
+Mailgun (paid)                 per-plan         enter your plan cap
+SMTP2GO (free)                 200 / day        1,000 / month
+Yahoo Mail                     no fixed cap     hourly, reputation-based
+Zoho Mail                      no fixed cap     varies by plan
+Custom / Own server            no fixed cap     enter your server cap

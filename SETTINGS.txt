@@ -1,0 +1,42 @@
+MailForge Pro by Tetra Technology - Settings and Data
+Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
+=========================================================
+
+WHERE YOUR DATA LIVES
+---------------------
+mailforge_data.json - created next to mailforge-pro.py on first run.
+mailforge_data.json.bak - backup of the last good save.
+mailforge_data.json.corrupt-YYYYMMDD-HHMMSS - kept if the main file
+  is corrupt and cannot be restored from .bak.
+mailforge-backup-YYYY-MM-DD.json - created by Dashboard > Backup data.
+
+WHAT IS IN mailforge_data.json
+------------------------------
+servers, lists, templates, campaigns, blacklist, log, daily_counts,
+campaign_progress, onboarding, settings (delay, skip_blacklist, theme).
+
+PASSWORDS
+---------
+On Windows, SMTP passwords are encrypted with Windows DPAPI and
+stored as DPAPI: values. They can only be decrypted on the same
+Windows user account on the same PC - do not copy the data file to
+another PC expecting the passwords to work there; re-enter them.
+On non-Windows systems passwords are stored in plain text - keep
+the file private and never share or upload it.
+Prefer App Passwords (Gmail / Outlook) over your main password.
+
+BACKUP / RESTORE
+----------------
+Dashboard > Backup data: saves a timestamped copy.
+Dashboard > Restore data: loads a backup after confirmation, and
+keeps a safety copy of your current data first.
+
+MOVING FROM ATLAS
+-----------------
+Put mailforge-pro.py in the same folder as your old atlas_data.json.
+MailForge Pro loads it once and saves it as mailforge_data.json.
+Your old file is kept, not deleted.
+
+RESET / START FRESH
+-------------------
+Close the app, delete mailforge_data.json (and .bak), run the app again.

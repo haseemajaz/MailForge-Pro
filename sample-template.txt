@@ -1,0 +1,17 @@
+Subject: {Hello|Hi|Hey} {name}, a quick note from {company}
+
+Body (plain-text example - paste into a template in MailForge Pro):
+{Hello|Hi|Hey} {name},
+
+This is a test template for {company} in {city}, {country}.
+Your email is {email}.
+
+Thanks,
+MailForge Pro Test
+
+Notes:
+- {name} {email} {company} {city} {country} come from your CSV columns.
+- Any CSV column name can be used as a placeholder: {column_name}
+- Spintax {Hello|Hi|Hey} picks one option at random per email.
+- A typo like {nmae} will now stay visible and warn you in Preview,
+  instead of silently disappearing.

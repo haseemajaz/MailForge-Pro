@@ -1,0 +1,1959 @@
+#!/usr/bin/env python3
+"""
+MailForge Pro
+=============
+Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+A Windows / macOS / Linux desktop bulk-mailer that sends through
+YOUR OWN SMTP servers, enforcing each provider's OFFICIAL send limits.
+
+Features
+--------
+- Unlimited SMTP servers (add as many as you own) with rotation,
+  connection tester and a live test-email sender
+- Provider auto-detection: adding a server fills in its official
+  daily cap, per-minute cap and max recipients per message
+- Hard limit enforcement: a server is skipped once it reaches its
+  cap for the rolling calendar day, the sender rotates to the next
+  server, and a campaign auto-pauses when the whole pool is capped
+- Unlimited contact lists: import TXT / CSV, de-duplicate, validate,
+  blacklist suppression and country / domain (TLD) filtering
+- Templates with personalisation: {name} {email} {company} {city}
+  {country} plus any CSV column, plain-text or HTML, spintax {a|b|c}
+- Campaigns: multiple saved campaigns, custom delay, optional
+  batch pause (pause after every N sends), live progress,
+  pause / resume / stop, full send log
+- Reports: export results to CSV (opens in Excel)
+- Everything is stored locally in mailforge_data.json next to this file
+
+Requirements: Python 3.9+ only. No pip installs - stdlib only
+(tkinter, smtplib, ssl, csv, json, threading).
+
+SECURITY NOTE: on Windows, server passwords are encrypted with
+Windows DPAPI and stored as DPAPI: values in mailforge_data.json.
+On macOS / Linux they are stored in plain text (no encryption -
+see the warning in the SMTP tab). Keep that file private, never
+share or upload it, and prefer App Passwords over main passwords.
+
+Run:  python mailforge-pro.py
+      (on Windows: double-click, or `py mailforge-pro.py`)
+
+IMPORTANT - about "unlimited"
+-----------------------------
+The app itself puts no artificial cap on servers, lists or
+campaigns. Real sending is capped by YOUR provider (Gmail,
+Outlook, Amazon SES, ...). This app enforces those official caps
+so your accounts do not get blocked. If your provider approves a
+higher quota for you, override the cap per-server in the editor.
+"""
+import base64
+import csv
+import json
+import os
+import random
+import re
+import smtplib
+import ssl
+import sys
+import threading
+import time
+import tkinter as tk
+from datetime import date, datetime
+from email.message import EmailMessage
+from email.utils import formataddr
+from tkinter import filedialog, messagebox, simpledialog, ttk
+
+APP_NAME = "MailForge Pro"
+APP_COPYRIGHT = "Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0."
+APP_OWNER = "Tetra Technology"
+APP_VERSION = "1.3.0"  # Group 1: resume + cap-reset hole + atomic save; Groups 2-5: batched saves, connection reuse, cached counts, TLS-only login, retry, provider picker, capacity fix, onboarding, template preview, non-destructive filter
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_FILE = os.path.join(BASE_DIR, "mailforge_data.json")
+LEGACY_DATA_FILE = os.path.join(BASE_DIR, "mailforge_data.json")  # v1.0-v1.2 name, migrated on load
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]{2,}$")
+
+# ------------------------------------------------------------------
+# Password protection (v1.3)
+# On Windows, SMTP passwords are encrypted with DPAPI
+# (CryptProtectData) via ctypes and stored as "DPAPI:<base64>".
+# DPAPI keys are tied to the Windows user account, so the value
+# only decrypts on the same PC / user. On non-Windows, or if DPAPI
+# is unavailable, passwords stay in plain text and the in-app
+# warning applies. Nothing here ever raises on DPAPI failure.
+# ------------------------------------------------------------------
+def _dpapi_available():
+    return os.name == "nt"
+
+def dpapi_encrypt(plain):
+    """Encrypt with Windows DPAPI. Returns 'DPAPI:<b64>' or None."""
+    if not plain or not _dpapi_available():
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        crypt32 = ctypes.windll.crypt32
+        kernel32 = ctypes.windll.kernel32
+        class DATA_BLOB(ctypes.Structure):
+            _fields_ = [("cbData", wintypes.DWORD), ("pbData", wintypes.LPBYTE)]
+        data_in = plain.encode("utf-8")
+        blob_in = DATA_BLOB(len(data_in), ctypes.cast(ctypes.create_string_buffer(data_in, len(data_in)), wintypes.LPBYTE))
+        blob_out = DATA_BLOB()
+        ok = crypt32.CryptProtectData(ctypes.byref(blob_in), None, None, None, None, 0x01, ctypes.byref(blob_out))
+        if not ok:
+            return None
+        try:
+            raw = ctypes.string_at(blob_out.pbData, blob_out.cbData)
+            return "DPAPI:" + base64.b64encode(raw).decode("ascii")
+        finally:
+            kernel32.LocalFree(blob_out.pbData)
+    except Exception:
+        return None
+
+def dpapi_decrypt(value):
+    """Decrypt a 'DPAPI:<b64>' value. Returns plain text or None."""
+    if not value or not str(value).startswith("DPAPI:"):
+        return None
+    if not _dpapi_available():
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        raw = base64.b64decode(str(value)[6:])
+        crypt32 = ctypes.windll.crypt32
+        kernel32 = ctypes.windll.kernel32
+        class DATA_BLOB(ctypes.Structure):
+            _fields_ = [("cbData", wintypes.DWORD), ("pbData", wintypes.LPBYTE)]
+        blob_in = DATA_BLOB(len(raw), ctypes.cast(ctypes.create_string_buffer(raw, len(raw)), wintypes.LPBYTE))
+        blob_out = DATA_BLOB()
+        ok = crypt32.CryptUnprotectData(ctypes.byref(blob_in), None, None, None, None, 0x01, ctypes.byref(blob_out))
+        if not ok:
+            return None
+        try:
+            return ctypes.string_at(blob_out.pbData, blob_out.cbData).decode("utf-8")
+        finally:
+            kernel32.LocalFree(blob_out.pbData)
+    except Exception:
+        return None
+
+def resolve_password(server):
+    """Return the usable password for a server dict: decrypt DPAPI
+    values, pass plain-text values through unchanged."""
+    pw = server.get("password", "") or ""
+    if str(pw).startswith("DPAPI:"):
+        dec = dpapi_decrypt(pw)
+        return dec if dec is not None else ""
+    return pw
+
+def encrypt_password_for_storage(plain):
+    """DPAPI-encrypt on Windows; otherwise return plain unchanged."""
+    if not plain:
+        return plain
+    enc = dpapi_encrypt(plain)
+    return enc if enc is not None else plain
+
+
+# ------------------------------------------------------------------
+# OFFICIAL PROVIDER SEND LIMITS
+# daily = messages/recipients per day (None = no fixed published cap,
+#         set your approved quota on the server)
+# per_minute = sending rate cap or None
+# per_message = max recipients in a single message or None
+# ------------------------------------------------------------------
+PROVIDERS = [
+ dict(name="Gmail (free)", match=["gmail", "googlemail"],
+      daily=500, per_minute=None, per_message=500,
+      notes="Free Gmail: 500 emails / day."),
+ dict(name="Google Workspace", match=["workspace"],
+      daily=2000, per_minute=None, per_message=2000,
+      notes="Workspace accounts: 2,000 / day (trial: 500 / day)."),
+ dict(name="Google Workspace (trial)", match=["gmail-trial"],
+      daily=500, per_minute=None, per_message=500,
+      notes="Workspace trial accounts are capped at 500 / day."),
+ dict(name="Outlook.com", match=["outlook.com", "hotmail", "live.com"],
+      daily=5000, per_minute=None, per_message=None,
+      notes="Outlook.com: 5,000 recipients / day."),
+ dict(name="Microsoft 365 / Outlook", match=["office365", "outlook"],
+      daily=10000, per_minute=30, per_message=500,
+      notes="10,000 recipients / day and 30 messages / minute per mailbox."),
+ dict(name="Amazon SES (sandbox)", match=["amazonaws-sandbox"],
+      daily=200, per_minute=None, per_message=50,
+      notes="Sandbox: 200 / day at 1 / second, 50 recipients / message."),
+ dict(name="Amazon SES (production)", match=["amazonaws", "ses."],
+      daily=None, per_minute=None, per_message=50,
+      notes="Production quota is per-account - enter your approved quota."),
+ dict(name="SendGrid (free trial)", match=["sendgrid-trial"],
+      daily=100, per_minute=None, per_message=None,
+      notes="Free trial: 100 / day for 60 days."),
+ dict(name="SendGrid", match=["sendgrid"],
+      daily=None, per_minute=None, per_message=None,
+      notes="Paid plans vary - enter the daily cap of your plan."),
+ dict(name="Mailgun (free)", match=["mailgun-free"],
+      daily=100, per_minute=None, per_message=None,
+      notes="Free plan: 100 / day."),
+ dict(name="Mailgun", match=["mailgun"],
+      daily=None, per_minute=None, per_message=None,
+      notes="Paid plans vary - enter the daily cap of your plan."),
+ dict(name="SMTP2GO (free)", match=["smtp2go"],
+      daily=200, per_minute=None, per_message=None,
+      notes="Free: 200 / day, 1,000 / month."),
+ dict(name="Yahoo Mail", match=["yahoo"],
+      daily=None, per_minute=None, per_message=None,
+      notes="No fixed daily cap published; hourly limits are reputation-based."),
+ dict(name="Zoho Mail", match=["zoho"],
+      daily=None, per_minute=None, per_message=None,
+      notes="No single fixed daily cap published; limits vary by plan."),
+ dict(name="Custom / Own server", match=[],
+      daily=None, per_minute=None, per_message=None,
+      notes="Your own server - set any cap you want, or leave blank."),
+]
+
+def detect_provider(host="", username=""):
+    text = (host + " " + username).lower()
+    best = PROVIDERS[-1]
+    best_len = -1
+    for p in PROVIDERS:
+        for m in p["match"]:
+            if m and m in text and len(m) > best_len:
+                best, best_len = p, len(m)
+    # smtp.gmail.com should be Gmail free by default, not Workspace
+    return best
+
+def spin(text):
+    """Expand spintax {a|b|c} (one level, repeatable)."""
+    def repl(m):
+        return random.choice(m.group(1).split("|"))
+    prev = None
+    while prev != text:
+        prev = text
+        text = re.sub(r"\{([^{}]*\|[^{}]*)\}", repl, text)
+    return text
+
+def find_unknown_placeholders(text, contact):
+    """Placeholders in text (after spintax) that are not a contact
+    field. v1.3: these are reported, never silently deleted."""
+    spun = spin(text or "")
+    known = {str(k) for k in (contact or {}).keys()}
+    found = re.findall(r"\{([a-zA-Z0-9_]+)\}", spun)
+    return sorted(set(found) - known)
+
+def personalise(text, contact):
+    """Personalise text, leaving unknown placeholders visible.
+    Use find_unknown_placeholders() to warn about them."""
+    out = spin(text or "")
+    for k, v in (contact or {}).items():
+        out = out.replace("{" + str(k) + "}", str(v or ""))
+    # v1.3: unknown placeholders are left in place, not deleted.
+    return out
+
+# ------------------------------------------------------------------
+# Local storage
+# ------------------------------------------------------------------
+def empty_data():
+    return dict(servers=[], lists=[], templates=[], campaigns=[],
+                blacklist=[], log=[], daily_counts={},
+                campaign_progress={}, onboarding=dict(tested=False,
+                test_sent=False), settings=dict(
+                    delay_seconds=5, skip_blacklist=True,
+                    theme="Light"))
+                # NOTE (v1.2, Group 4): batch_size / batch_pause /
+                # verify_before_send were stored but never enforced and
+                # had no UI, so they were removed. Batch pause is now
+                # a visible per-campaign field (off by default), and
+                # format/blacklist validation runs on every send.
+
+class Store:
+    def __init__(self):
+        self.data = empty_data()
+        self.load_warning = ""
+        self._today_cache = {}
+        self.load()
+    def load(self):
+        # v1.3 migration: if mailforge_data.json is missing but the
+        # old atlas_data.json exists in the same folder, load the old
+        # file and save it as mailforge_data.json. Old file is kept.
+        self._migrated_from_legacy = False
+        src_file = DATA_FILE
+        if not os.path.exists(DATA_FILE) and os.path.exists(LEGACY_DATA_FILE):
+            src_file = LEGACY_DATA_FILE
+            self._migrated_from_legacy = True
+        if not os.path.exists(src_file):
+            return
+        try:
+            with open(src_file, encoding="utf-8") as f:
+                loaded = json.load(f)
+        except Exception:
+            # Corrupt main file: try the backup instead of wiping
+            # everything, and keep the corrupt file for inspection.
+            bak = src_file + ".bak"
+            try:
+                with open(bak, encoding="utf-8") as f:
+                    loaded = json.load(f)
+                self.load_warning = ("mailforge_data.json was corrupt, "
+                                     "restored from mailforge_data.json.bak")
+            except Exception:
+                stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+                corrupt = src_file + f".corrupt-{stamp}"
+                try:
+                    os.replace(src_file, corrupt)
+                except Exception:
+                    pass
+                self.data = empty_data()
+                self.load_warning = ("mailforge_data.json was corrupt and "
+                                     f"could not be restored; kept as {corrupt}")
+                return
+        base = empty_data()
+        base.update(loaded)
+        base["settings"] = {**empty_data()["settings"],
+                            **loaded.get("settings", {})}
+        base["daily_counts"] = loaded.get("daily_counts") or {}
+        base["campaign_progress"] = loaded.get("campaign_progress") or {}
+        base["onboarding"] = {**empty_data()["onboarding"],
+                              **loaded.get("onboarding", {})}
+        self.data = base
+        self._today_cache = {}
+        if getattr(self, "_migrated_from_legacy", False):
+            self.load_warning = ("Loaded your old atlas_data.json and "
+                                 "saved it as mailforge_data.json. "
+                                 "The old file was kept.")
+            # Save as the new name (passwords DPAPI-encrypted on Windows).
+            self.save()
+    def save(self):
+        # v1.3: on Windows, migrate plain-text passwords to DPAPI
+        # before writing. In-memory values stay usable (smtp_connect
+        # decrypts DPAPI values via resolve_password()).
+        if _dpapi_available():
+            for srv in self.data.get("servers", []):
+                pw = srv.get("password", "") or ""
+                if pw and not str(pw).startswith("DPAPI:"):
+                    enc = dpapi_encrypt(pw)
+                    if enc:
+                        srv["password"] = enc
+        # Atomic save: write temp file in the same folder, fsync,
+        # keep a .bak of the last good file, then rename into place.
+        # An interrupted write can no longer wipe mailforge_data.json.
+        tmp = DATA_FILE + ".tmp"
+        bak = DATA_FILE + ".bak"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.data, f, indent=1, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            if os.path.exists(DATA_FILE):
+                try:
+                    import shutil
+                    shutil.copyfile(DATA_FILE, bak)
+                except Exception:
+                    pass
+            os.replace(tmp, DATA_FILE)
+            # Passwords: DPAPI-encrypted on Windows, plain text elsewhere: restrict
+            # permissions where the OS allows it (POSIX 0600).
+            # Windows: no chmod equivalent here; the in-app warning
+            # is the protection. Best-effort only, never fatal.
+            try:
+                if os.name != "nt":
+                    os.chmod(DATA_FILE, 0o600)
+                    if os.path.exists(bak):
+                        os.chmod(bak, 0o600)
+            except Exception:
+                pass
+        except Exception as e:
+            print("Could not save data:", e)
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except Exception:
+                pass
+    # -- daily usage -------------------------------------------------
+    # Daily counts live in a separate daily_counts dict, keyed by the
+    # server's host+username (not its generated id), so neither
+    # clearing the log nor deleting and re-adding a server resets them.
+    def _counter_key(self, server):
+        host = str(server.get("host", "")).strip().lower()
+        user = str(server.get("username", "")).strip().lower()
+        if host or user:
+            return f"{host}|{user}"
+        return str(server.get("id", ""))
+    def record_sent(self, server):
+        if not server:
+            return
+        today = date.today().isoformat()
+        day = self.data.setdefault("daily_counts", {}).setdefault(today, {})
+        key = self._counter_key(server)
+        day[key] = int(day.get(key, 0)) + 1
+        # Group 2: keep the cached daily count in step, so
+        # sent_today() never needs to re-scan the log.
+        ck = (today, key)
+        if ck in self._today_cache:
+            self._today_cache[ck] = int(self._today_cache[ck]) + 1
+    def sent_today(self, server):
+        # server may be a dict (new callers) or an id string (legacy).
+        if isinstance(server, dict):
+            server_id = server.get("id")
+            key = self._counter_key(server)
+        else:
+            server_id = server
+            key = str(server)
+        today = date.today().isoformat()
+        # Group 2: cache the (expensive) log scan per server per day.
+        # The cache is filled on first use, bumped by record_sent(),
+        # and cleared on load(). Clearing the log does not clear the
+        # cache, so counts survive a cleared log by design.
+        ck = (today, key)
+        if ck in self._today_cache:
+            return int(self._today_cache[ck])
+        counted = int(self.data.get("daily_counts", {}).get(today, {}).get(key, 0))
+        log_count = sum(1 for r in self.data["log"]
+                        if r.get("server_id") == server_id
+                        and r.get("status") == "sent"
+                        and str(r.get("time", "")).startswith(today))
+        # max(): counts survive a cleared log; the log covers data
+        # saved before daily_counts existed.
+        value = max(counted, log_count)
+        self._today_cache[ck] = value
+        return value
+    def remaining(self, server):
+        cap = server.get("daily_limit")
+        if not cap:
+            return None  # no fixed cap set
+        return max(0, int(cap) - self.sent_today(server))
+
+# ------------------------------------------------------------------
+# Real SMTP sending
+# ------------------------------------------------------------------
+def smtp_connect(server):
+    """Open (and log in to) an SMTP server.
+
+    Group 3: "None" security must NOT log in over plain SMTP.
+    A username + "None" raises unless the user explicitly
+    confirmed plain-text login in ServerDialog (allow_plain_login).
+    With no username, a plain connection without login is allowed
+    (some local / no-auth servers), but no password is ever sent.
+    """
+    host, port = server["host"], int(server.get("port") or 587)
+    security = (server.get("security") or "STARTTLS").upper()
+    # Refuse BEFORE opening any connection: no point connecting
+    # to a server we will not log in to.
+    if (security == "NONE" and server.get("username")
+            and not server.get("allow_plain_login")):
+        raise ValueError(
+            "Plain SMTP login refused: this server uses security "
+            "'None', so your password would travel unencrypted. "
+            "Choose STARTTLS (port 587) or SSL (port 465) instead.")
+    ctx = ssl.create_default_context()
+    if security == "SSL":
+        conn = smtplib.SMTP_SSL(host, port, timeout=30, context=ctx)
+    elif security == "NONE":
+        conn = smtplib.SMTP(host, port, timeout=30)
+        conn.ehlo()
+    else:
+        conn = smtplib.SMTP(host, port, timeout=30)
+        conn.ehlo()
+        if security == "STARTTLS":
+            conn.starttls(context=ctx)
+            conn.ehlo()
+    if server.get("username"):
+        conn.login(server["username"], resolve_password(server))
+    return conn
+
+def _friendly_error(err):
+    """Map a raw SMTP error to a short, actionable message."""
+    text = str(err)
+    low = text.lower()
+    if "535" in text or "authentication failed" in low or "bad credentials" in low:
+        return ("Wrong password / App Password (535). Use an App "
+                "Password, not your normal password, and check for "
+                "extra spaces.")
+    if "550" in text:
+        return "Mailbox not found / rejected by the server (550)."
+    if "421" in text or "451" in text or "450" in text:
+        return ("Temporary server failure (4xx). This is retried "
+                "automatically a few times before it is marked failed.")
+    if "timed out" in low or "timeout" in low:
+        return "Connection timed out — check host, port and firewall."
+    if "connection refused" in low or "name or service not known" in low or "nodename nor servname" in low:
+        return "Could not reach the server — check host and port."
+    return text
+
+def _is_transient_error(err):
+    """True for failures worth retrying: 4xx codes, timeouts and
+    temporary network errors. 5xx codes are permanent."""
+    text = str(err)
+    low = text.lower()
+    import re as _re
+    m = _re.search(r"\b(\d{3})\b", text)
+    if m:
+        code = int(m.group(1))
+        if 400 <= code < 500:
+            return True
+        if code >= 500:
+            return False
+    for marker in ("timed out", "timeout", "connection reset",
+                   "temporarily", "try again", "rate limit",
+                   "too many", "service unavailable", "421", "451", "450"):
+        if marker in low:
+            return True
+    return False
+
+def _close_conn(conn):
+    try:
+        conn.quit()
+    except Exception:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+def send_via_cached(server, contact, template, conns, reply_to=None):
+    """Group 2: reuse one SMTP connection per server per campaign.
+    conns maps server id -> open connection. On failure the cached
+    connection is closed and dropped, so the next attempt reconnects.
+    Returns (True, "") or raises the original exception."""
+    key = server.get("id") or server.get("host")
+    conn = conns.get(key)
+    if conn is None:
+        conn = smtp_connect(server)
+        conns[key] = conn
+    try:
+        conn.send_message(build_message(server, contact, template, reply_to=reply_to))
+    except Exception:
+        _close_conn(conn)
+        conns.pop(key, None)
+        raise
+    return True, ""
+
+def send_with_retry(server, contact, template, conns, stop_check=None, max_attempts=3, reply_to=None):
+    """Group 3: retry transient failures 2-3x with backoff.
+    Returns (ok, friendly_error_or_"", attempts). Permanent (5xx)
+    failures fail immediately; transient ones sleep 2s then 5s
+    (interruptible via stop_check) before retrying."""
+    last_err = ""
+    for attempt in range(1, max_attempts + 1):
+        try:
+            send_via_cached(server, contact, template, conns, reply_to=reply_to)
+            return True, "", attempt
+        except Exception as e:
+            last_err = _friendly_error(e)
+            if attempt >= max_attempts or not _is_transient_error(e):
+                return False, last_err, attempt
+            wait = 2.0 if attempt == 1 else 5.0
+            end = time.time() + wait
+            while time.time() < end:
+                if stop_check and stop_check():
+                    return False, last_err + " (stopped during retry wait)", attempt
+                time.sleep(0.2)
+    return False, last_err, max_attempts
+
+def build_message(server, contact, template, reply_to=None):
+    msg = EmailMessage()
+    from_email = server.get("from_email") or server.get("username", "")
+    from_name = personalise(server.get("from_name", ""), contact) or from_email
+    msg["From"] = formataddr((from_name, from_email))
+    msg["To"] = contact["email"]
+    # v1.3 deliverability headers: Reply-To (per template / campaign,
+    # defaulting to the sending server username) and List-Unsubscribe.
+    rt = (reply_to or (template or {}).get("reply_to") or from_email or "").strip()
+    if rt:
+        msg["Reply-To"] = rt
+    if from_email:
+        msg["List-Unsubscribe"] = f"<mailto:{from_email}>"
+    msg["Subject"] = personalise(template.get("subject", ""), contact)
+    body = personalise(template.get("body", ""), contact)
+    if (template.get("format") or "Plain text") == "HTML":
+        msg.set_content("This message requires an HTML mail reader.")
+        msg.add_alternative(body, subtype="html")
+    else:
+        msg.set_content(body)
+    return msg
+
+def send_one(server, contact, template, reply_to=None):
+    """Send one real email. Returns (True,'') or (False, error)."""
+    conn = smtp_connect(server)
+    try:
+        conn.send_message(build_message(server, contact, template, reply_to=reply_to))
+    finally:
+        try:
+            conn.quit()
+        except Exception:
+            pass
+    return True, ""
+
+def test_server(server):
+    conn = smtp_connect(server)
+    try:
+        conn.noop()
+    finally:
+        try:
+            conn.quit()
+        except Exception:
+            pass
+    return True
+
+# ------------------------------------------------------------------
+# Main window
+# ------------------------------------------------------------------
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title(f"{APP_NAME}  v{APP_VERSION}")
+        self.geometry("1080x720")
+        self.minsize(900, 600)
+        self.store = Store()
+        self._apply_theme()
+        self.send_thread = None
+        self.send_state = dict(running=False, paused=False, stop=False)
+        self._pending_saves = 0  # Group 2: flush Store.save() in batches
+        self._last_ui_refresh = 0.0
+        self._build_ui()
+        self.refresh_all()
+
+    def _build_ui(self):
+        top = ttk.Frame(self, padding=10)
+        top.pack(fill="x")
+        ttk.Label(top, text=APP_NAME, font=("TkDefaultFont", 16, "bold")).pack(side="left")
+        ttk.Label(top, text="  Sends through your own SMTP servers - "
+                  "official provider limits enforced").pack(side="left")
+        menubar = tk.Menu(self)
+        help_menu = tk.Menu(menubar, tearoff=0)
+        help_menu.add_command(label="About MailForge Pro", command=self._show_about)
+        menubar.add_cascade(label="Help", menu=help_menu)
+        self.config(menu=menubar)
+        self.nb = ttk.Notebook(self)
+        self.nb.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        self.tab_dash = ttk.Frame(self.nb, padding=10)
+        self.tab_smtp = ttk.Frame(self.nb, padding=10)
+        self.tab_contacts = ttk.Frame(self.nb, padding=10)
+        self.tab_templates = ttk.Frame(self.nb, padding=10)
+        self.tab_send = ttk.Frame(self.nb, padding=10)
+        self.tab_limits = ttk.Frame(self.nb, padding=10)
+        self.tab_black = ttk.Frame(self.nb, padding=10)
+        self.tab_reports = ttk.Frame(self.nb, padding=10)
+        for tab, label in [
+                (self.tab_dash, "Dashboard"), (self.tab_smtp, "SMTP Servers"),
+                (self.tab_contacts, "Contacts"), (self.tab_templates, "Templates"),
+                (self.tab_send, "Campaigns / Send"),
+                (self.tab_limits, "Send Limits"),
+                (self.tab_black, "Blacklist"),
+                (self.tab_reports, "Reports / Log")]:
+            self.nb.add(tab, text=label)
+        self._dashboard_tab(); self._smtp_tab(); self._contacts_tab()
+        self._templates_tab(); self._send_tab(); self._limits_tab()
+        self._blacklist_tab(); self._reports_tab()
+
+    # ---------------- v1.3: theme, About, backup / restore --------
+    def _apply_theme(self):
+        try:
+            style = ttk.Style(self)
+            style.theme_use("clam")
+        except Exception:
+            style = ttk.Style(self)
+        theme = (self.store.data.get("settings", {}) or {}).get("theme", "Light")
+        self._theme = theme
+        try:
+            if theme == "Dark":
+                style.configure(".", background="#2b2b2b", foreground="#f0f0f0",
+                                fieldbackground="#3a3a3a")
+                style.configure("TLabel", background="#2b2b2b", foreground="#f0f0f0")
+                style.configure("TFrame", background="#2b2b2b")
+                style.configure("TLabelframe", background="#2b2b2b", foreground="#f0f0f0")
+                style.configure("TLabelframe.Label", background="#2b2b2b", foreground="#f0f0f0")
+                style.configure("TButton", background="#3a3a3a", foreground="#f0f0f0")
+                style.configure("TEntry", fieldbackground="#3a3a3a", foreground="#f0f0f0")
+                style.configure("TCombobox", fieldbackground="#3a3a3a", foreground="#f0f0f0")
+                self.configure(background="#2b2b2b")
+            else:
+                style.configure(".", background="#f0f0f0", foreground="#000000",
+                                fieldbackground="#ffffff")
+                self.configure(background="#f0f0f0")
+        except Exception:
+            pass
+
+    def _toggle_theme(self):
+        cur = (self.store.data.get("settings", {}) or {}).get("theme", "Light")
+        new = "Dark" if cur == "Light" else "Light"
+        self.store.data.setdefault("settings", {})["theme"] = new
+        self.store.save()
+        self._apply_theme()
+        self.refresh_all()
+
+    def _show_about(self):
+        messagebox.showinfo(
+            "About MailForge Pro",
+            f"MailForge Pro  v{APP_VERSION}\n\n"
+            f"{APP_COPYRIGHT}\n\n"
+            "A desktop bulk-mailer by Tetra Technology. Sends real email "
+            "through your own SMTP servers, enforcing each provider's "
+            "official send limits.")
+
+    def _backup_data(self):
+        try:
+            self.store.save()
+        except Exception:
+            pass
+        path = filedialog.asksaveasfilename(
+            defaultextension=".json", filetypes=[("JSON backup", "*.json")],
+            initialfile=f"mailforge-backup-{date.today().isoformat()}.json")
+        if not path:
+            return
+        try:
+            import shutil
+            shutil.copyfile(DATA_FILE, path)
+            messagebox.showinfo(APP_NAME, f"Backup saved:\n{path}")
+        except Exception as e:
+            messagebox.showerror(APP_NAME, f"Backup failed:\n{e}")
+
+    def _restore_data(self):
+        path = filedialog.askopenfilename(
+            filetypes=[("JSON backup", "*.json"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            with open(path, encoding="utf-8") as f:
+                json.load(f)
+        except Exception as e:
+            messagebox.showerror(APP_NAME, f"That file is not a valid backup:\n{e}")
+            return
+        if not messagebox.askyesno(
+                APP_NAME,
+                "Restore this backup? Your current data will be kept as a "
+                "safety copy first, then replaced by the backup."):
+            return
+        try:
+            import shutil
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            safety = DATA_FILE + f".before-restore-{stamp}"
+            if os.path.exists(DATA_FILE):
+                shutil.copyfile(DATA_FILE, safety)
+            shutil.copyfile(path, DATA_FILE)
+            self.store = Store()
+            self._apply_theme()
+            self.refresh_all()
+            messagebox.showinfo(
+                APP_NAME, f"Restored from:\n{path}\n\nSafety copy kept as:\n{safety}")
+        except Exception as e:
+            messagebox.showerror(APP_NAME, f"Restore failed:\n{e}")
+
+    def refresh_all(self):
+        self._refresh_dashboard(); self._refresh_servers()
+        self._refresh_lists(); self._refresh_templates()
+        self._refresh_campaigns(); self._refresh_blacklist()
+        self._refresh_log()
+
+    # ---------------- Dashboard ------------------------------------
+    def _dashboard_tab(self):
+        # Group 5: first-run onboarding — 3 steps, with live ticks.
+        self.onboard_frame = ttk.LabelFrame(self.tab_dash,
+                                            text="First run — 3 steps",
+                                            padding=8)
+        self.onboard_frame.pack(fill="x", pady=(0, 8))
+        self.onboard_labels = []
+        for _ in range(3):
+            lab = ttk.Label(self.onboard_frame, text="")
+            lab.pack(anchor="w")
+            self.onboard_labels.append(lab)
+        ttk.Button(self.onboard_frame, text="Go to SMTP Servers",
+                   command=lambda: self.nb.select(self.tab_smtp)).pack(
+                       anchor="w", pady=(4, 0))
+        # v1.3: total daily-capacity progress bar
+        cap_frame = ttk.LabelFrame(self.tab_dash, text="Daily capacity", padding=8)
+        cap_frame.pack(fill="x", pady=(0, 8))
+        self.dash_total_label = ttk.Label(cap_frame, text="")
+        self.dash_total_label.pack(anchor="w")
+        self.dash_total_progress = ttk.Progressbar(cap_frame, mode="determinate", maximum=100)
+        self.dash_total_progress.pack(fill="x", pady=4)
+        self.dash_server_bars = ttk.Frame(cap_frame)
+        self.dash_server_bars.pack(fill="x")
+        self.dash_text = tk.Text(self.tab_dash, height=18, wrap="word",
+                                 state="disabled")
+        self.dash_text.pack(fill="both", expand=True)
+        bar = ttk.Frame(self.tab_dash); bar.pack(fill="x", pady=8)
+        ttk.Button(bar, text="Refresh", command=self._refresh_dashboard).pack(side="left")
+        ttk.Button(bar, text="Add SMTP server",
+                   command=lambda: self.nb.select(self.tab_smtp)).pack(side="left", padx=6)
+        ttk.Button(bar, text="Import contacts",
+                   command=lambda: self.nb.select(self.tab_contacts)).pack(side="left")
+        ttk.Button(bar, text="Backup data", command=self._backup_data).pack(side="left", padx=6)
+        ttk.Button(bar, text="Restore data", command=self._restore_data).pack(side="left")
+        ttk.Button(bar, text="Light / Dark theme", command=self._toggle_theme).pack(side="left", padx=6)
+        ttk.Button(bar, text="About", command=self._show_about).pack(side="left")
+        ttk.Label(self.tab_dash, text=APP_COPYRIGHT).pack(anchor="w", pady=(4, 0))
+
+    def _refresh_dashboard(self):
+        d = self.store.data
+        # Group 5: update the onboarding checklist.
+        if hasattr(self, "onboard_labels"):
+            ob = d.get("onboarding", {}) or {}
+            steps = [
+                (bool(d["servers"]),
+                 "1. Add an SMTP server  (SMTP Servers tab)"),
+                (bool(ob.get("tested")),
+                 "2. Test the connection  (SMTP Servers > Test connection)"),
+                (bool(ob.get("test_sent")),
+                 "3. Send a test email to yourself  "
+                 "(SMTP Servers > Send test email)"),
+            ]
+            for lab, (done, text) in zip(self.onboard_labels, steps):
+                lab.config(text=("✓ " if done else "☐ ") + text)
+            if all(done for done, _ in steps):
+                self.onboard_frame.config(text="First run — done ✓")
+        total_cap, total_left = 0, 0
+        lines = [f"Today: {date.today().isoformat()}", ""]
+        for s in d["servers"]:
+            left = self.store.remaining(s)
+            cap = s.get("daily_limit")
+            total_cap += int(cap or 0)
+            total_left += int(left or 0)
+            lines.append(f"  SMTP  {s.get('name','')}  <{s.get('from_email','')}>  "
+                         f"provider: {s.get('provider','Custom')}  "
+                         f"sent today: {self.store.sent_today(s)}  "
+                         f"cap: {cap if cap else 'no fixed cap set'}  "
+                         f"remaining: {left if left is not None else '-'}")
+        if not d["servers"]:
+            lines.append("  No SMTP servers yet - add one in the SMTP Servers tab.")
+        contacts = sum(len(x.get("contacts", [])) for x in d["lists"])
+        lines += ["",
+                  f"SMTP servers: {len(d['servers'])}    "
+                  f"Combined daily capacity: {total_cap}    "
+                  f"Remaining today: {total_left}",
+                  f"Contact lists: {len(d['lists'])}    Contacts: {contacts}",
+                  f"Templates: {len(d['templates'])}    "
+                  f"Campaigns: {len(d['campaigns'])}    "
+                  f"Blacklisted: {len(d['blacklist'])}",
+                  f"Emails logged: {len(d['log'])}",
+                  "", "How it works: pick a list + template in "
+                  "Campaigns / Send. The sender rotates through your "
+                  "servers, skips any server that has hit its official "
+                  "daily cap, and auto-pauses when the whole pool is capped."]
+        # v1.3: progress bars for total and per-server daily capacity.
+        if hasattr(self, "dash_total_progress"):
+            used = total_cap - total_left
+            pct = (100.0 * used / total_cap) if total_cap else 0
+            self.dash_total_progress.config(value=pct)
+            self.dash_total_label.config(
+                text=f"Sent today: {used} of {total_cap} daily capacity "
+                     f"({pct:.0f}% used)  |  Remaining today: {total_left}")
+            for w in self.dash_server_bars.winfo_children():
+                w.destroy()
+            for srv in d["servers"]:
+                cap = srv.get("daily_limit")
+                if cap:
+                    su = self.store.sent_today(srv)
+                    row = ttk.Frame(self.dash_server_bars)
+                    row.pack(fill="x", pady=1)
+                    ttk.Label(row, text=f"{srv.get('name','')} ({srv.get('provider','')}): ",
+                              width=32).pack(side="left")
+                    pb = ttk.Progressbar(row, mode="determinate", maximum=100,
+                                         value=100.0 * su / int(cap))
+                    pb.pack(side="left", fill="x", expand=True)
+                    ttk.Label(row, text=f" {su}/{cap}").pack(side="left")
+        if getattr(self.store, "load_warning", ""):
+            lines.append("")
+            lines.append("Note: " + self.store.load_warning)
+        self.dash_text.config(state="normal")
+        self.dash_text.delete("1.0", "end")
+        self.dash_text.insert("1.0", "\n".join(lines))
+        self.dash_text.config(state="disabled")
+
+    # ---------------- SMTP servers ---------------------------------
+    def _smtp_tab(self):
+        cols = ("name", "host", "user", "provider", "cap", "sent", "left")
+        self.srv_tree = ttk.Treeview(self.tab_smtp, columns=cols,
+                                     show="headings", height=14)
+        for c, w in [("name", 150), ("host", 180), ("user", 190),
+                     ("provider", 150), ("cap", 80), ("sent", 80), ("left", 90)]:
+            self.srv_tree.heading(c, text=c.title())
+            self.srv_tree.column(c, width=w)
+        self.srv_tree.pack(fill="both", expand=True)
+        bar = ttk.Frame(self.tab_smtp); bar.pack(fill="x", pady=8)
+        ttk.Button(bar, text="Add server", command=self._add_server).pack(side="left")
+        ttk.Button(bar, text="Edit", command=self._edit_server).pack(side="left", padx=6)
+        ttk.Button(bar, text="Delete", command=self._delete_server).pack(side="left")
+        ttk.Button(bar, text="Test connection", command=self._test_server).pack(side="left", padx=6)
+        ttk.Button(bar, text="Send test email", command=self._test_email).pack(side="left")
+        ttk.Label(self.tab_smtp, text="Tip: for Gmail use an App Password "
+                  "(Google Account > Security > App passwords), not your "
+                  "normal password. Same for Outlook / Yahoo where offered."
+                  ).pack(anchor="w")
+        # v1.3: DPAPI on Windows, plain text elsewhere — warn accordingly.
+        _sec_note = ("Security: on Windows, passwords are encrypted with "
+                     "Windows DPAPI in mailforge_data.json. On macOS / Linux "
+                     "they are stored in plain text — keep that file private "
+                     "and never share or upload it. Use an App Password, not "
+                     "your main account password.")
+        ttk.Label(self.tab_smtp, wraplength=1000, text=_sec_note).pack(anchor="w", pady=(6, 0))
+
+    def _refresh_servers(self):
+        if not hasattr(self, "srv_tree"):
+            return
+        self.srv_tree.delete(*self.srv_tree.get_children())
+        for s in self.store.data["servers"]:
+            left = self.store.remaining(s)
+            self.srv_tree.insert("", "end", iid=s["id"], values=(
+                s.get("name", ""), f"{s.get('host','')}:{s.get('port','')}",
+                s.get("username", ""), s.get("provider", ""),
+                s.get("daily_limit") or "-", self.store.sent_today(s),
+                left if left is not None else "-"))
+
+    def _selected_server(self):
+        sel = self.srv_tree.selection()
+        if not sel:
+            messagebox.showinfo(APP_NAME, "Select a server first.")
+            return None
+        return next((s for s in self.store.data["servers"]
+                     if s["id"] == sel[0]), None)
+
+    def _add_server(self):
+        dlg = ServerDialog(self)
+        if dlg.result:
+            dlg.result["id"] = f"s{int(time.time()*1000)}"
+            self.store.data["servers"].append(dlg.result)
+            self.store.save(); self.refresh_all()
+
+    def _edit_server(self):
+        s = self._selected_server()
+        if not s:
+            return
+        dlg = ServerDialog(self, s)
+        if dlg.result:
+            s.update(dlg.result); self.store.save(); self.refresh_all()
+
+    def _delete_server(self):
+        s = self._selected_server()
+        if s and messagebox.askyesno(APP_NAME, f"Delete server {s.get('name')}?"):
+            self.store.data["servers"] = [
+                x for x in self.store.data["servers"] if x["id"] != s["id"]]
+            self.store.save(); self.refresh_all()
+
+    def _test_server(self):
+        s = self._selected_server()
+        if not s:
+            return
+        def work():
+            try:
+                test_server(s)
+                self.store.data.setdefault("onboarding", {})["tested"] = True
+                self.store.save()
+                self.after(0, lambda: messagebox.showinfo(
+                    APP_NAME, f"Connected and logged in to {s['host']} OK."))
+            except Exception as e:
+                msg = _friendly_error(e)
+                self.after(0, lambda: messagebox.showerror(
+                    APP_NAME, f"Connection failed:\n{msg}\n\nDetails: {e}"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _test_email(self):
+        s = self._selected_server()
+        if not s:
+            return
+        to = simpledialog.askstring(APP_NAME, "Send test email to:")
+        if not to:
+            return
+        tpl = dict(subject="Test email from MailForge Pro",
+                   body="Hello {name},\n\nThis is a test email. "
+                        "Your SMTP server is working.\n",
+                   format="Plain text")
+        contact = dict(email=to.strip(), name=to.split("@")[0])
+        def work():
+            try:
+                send_one(s, contact, tpl)
+                self.store.data.setdefault("onboarding", {})["test_sent"] = True
+                self._log(s, contact["email"], tpl["subject"], "sent", "")
+                self._flush_save()
+                self.after(0, lambda: messagebox.showinfo(
+                    APP_NAME, f"Test email sent to {to}."))
+            except Exception as e:
+                msg = _friendly_error(e)
+                self.after(0, lambda: messagebox.showerror(
+                    APP_NAME, f"Send failed:\n{msg}\n\nDetails: {e}"))
+        threading.Thread(target=work, daemon=True).start()
+
+    # ---------------- Contacts -------------------------------------
+    def _contacts_tab(self):
+        top = ttk.Frame(self.tab_contacts); top.pack(fill="x")
+        ttk.Label(top, text="List:").pack(side="left")
+        self.list_var = tk.StringVar()
+        self.list_box = ttk.Combobox(top, textvariable=self.list_var,
+                                     state="readonly", width=40)
+        self.list_box.pack(side="left", padx=6)
+        self.list_box.bind("<<ComboboxSelected>>", lambda e: self._show_contacts())
+        ttk.Button(top, text="New list", command=self._new_list).pack(side="left")
+        ttk.Button(top, text="Delete list", command=self._delete_list).pack(side="left", padx=6)
+        search_row = ttk.Frame(self.tab_contacts); search_row.pack(fill="x", pady=(4, 0))
+        ttk.Label(search_row, text="Search contacts:").pack(side="left")
+        self.contact_search_var = tk.StringVar()
+        self.contact_search = ttk.Entry(search_row, textvariable=self.contact_search_var, width=40)
+        self.contact_search.pack(side="left", padx=6)
+        self.contact_search.bind("<KeyRelease>", lambda e: self._show_contacts())
+        cols = ("email", "name", "company", "country")
+        self.contact_tree = ttk.Treeview(self.tab_contacts, columns=cols,
+                                         show="headings", height=13)
+        for c, w in [("email", 260), ("name", 180), ("company", 180), ("country", 120)]:
+            self.contact_tree.heading(c, text=c.title())
+            self.contact_tree.column(c, width=w)
+        self.contact_tree.pack(fill="both", expand=True, pady=8)
+        bar = ttk.Frame(self.tab_contacts); bar.pack(fill="x")
+        ttk.Button(bar, text="Import TXT / CSV", command=self._import_contacts).pack(side="left")
+        ttk.Button(bar, text="Add one", command=self._add_contact).pack(side="left", padx=6)
+        ttk.Button(bar, text="Remove selected", command=self._remove_contact).pack(side="left")
+        ttk.Button(bar, text="Validate list", command=self._validate_list).pack(side="left", padx=6)
+        ttk.Button(bar, text="Filter to a new list…", command=self._filter_list).pack(side="left")
+        self.contact_info = ttk.Label(self.tab_contacts, text="")
+        self.contact_info.pack(anchor="w", pady=4)
+
+    def _current_list(self):
+        name = self.list_var.get()
+        return next((x for x in self.store.data["lists"]
+                     if x["name"] == name), None)
+
+    def _refresh_lists(self):
+        if not hasattr(self, "list_box"):
+            return
+        names = [x["name"] for x in self.store.data["lists"]]
+        self.list_box["values"] = names
+        if names and self.list_var.get() not in names:
+            self.list_var.set(names[0])
+        self._show_contacts()
+
+    def _show_contacts(self):
+        if not hasattr(self, "contact_tree"):
+            return
+        self.contact_tree.delete(*self.contact_tree.get_children())
+        lst = self._current_list()
+        contacts = lst.get("contacts", []) if lst else []
+        # v1.3 search: filter displayed contacts by email/name/company/city/country.
+        q = (self.contact_search_var.get() if hasattr(self, "contact_search_var") else "").strip().lower()
+        if q:
+            contacts = [c for c in contacts
+                        if q in " ".join(str(c.get(k, "")) for k in
+                                         ("email", "name", "company", "city", "country")).lower()]
+        for i, c in enumerate(contacts[:2000]):
+            self.contact_tree.insert("", "end", iid=str(i), values=(
+                c.get("email", ""), c.get("name", ""),
+                c.get("company", ""), c.get("country", "")))
+        total = len(lst.get("contacts", [])) if lst else 0
+        shown = f"{len(contacts)} contacts"
+        if q:
+            shown += f" matching '{q}' (of {total})"
+        elif total > 2000:
+            shown += " (showing first 2,000)"
+        self.contact_info.config(text=shown)
+
+    def _new_list(self):
+        name = simpledialog.askstring(APP_NAME, "Name for the new list:")
+        if name and name.strip():
+            self.store.data["lists"].append(
+                dict(name=name.strip(), contacts=[]))
+            self.store.save(); self.list_var.set(name.strip())
+            self.refresh_all()
+
+    def _delete_list(self):
+        lst = self._current_list()
+        if lst and messagebox.askyesno(APP_NAME, f"Delete list {lst['name']}?"):
+            self.store.data["lists"].remove(lst)
+            self.store.save(); self.refresh_all()
+
+    def _import_contacts(self):
+        lst = self._current_list()
+        if not lst:
+            messagebox.showinfo(APP_NAME, "Create a list first.")
+            return
+        path = filedialog.askopenfilename(
+            title="Import contacts",
+            filetypes=[("CSV / TXT", "*.csv *.txt"), ("All files", "*.*")])
+        if not path:
+            return
+        existing = {c["email"].lower() for c in lst["contacts"]}
+        added = skipped = 0
+        try:
+            with open(path, newline="", encoding="utf-8-sig",
+                      errors="ignore") as f:
+                sample = f.read(4096); f.seek(0)
+                is_csv = "," in sample or ";" in sample
+                rows = []
+                if is_csv:
+                    try:
+                        dialect = csv.Sniffer().sniff(sample, delimiters=",;")
+                    except Exception:
+                        dialect = csv.excel
+                    rows = list(csv.DictReader(f, dialect=dialect))
+                else:
+                    rows = [dict(email=line.strip()) for line in f if line.strip()]
+            for row in rows:
+                low = {(k or "").strip().lower(): (v or "").strip()
+                       for k, v in row.items() if k}
+                email = (low.get("email") or low.get("e-mail") or
+                         low.get("mail") or next(
+                             (v for v in low.values() if "@" in v), "")).lower()
+                if not EMAIL_RE.match(email) or email in existing:
+                    skipped += 1; continue
+                contact = dict(email=email,
+                               name=low.get("name", "") or email.split("@")[0],
+                               company=low.get("company", ""),
+                               city=low.get("city", ""),
+                               country=low.get("country", ""))
+                contact.update(low)  # keep every CSV column for {placeholders}
+                contact["email"] = email
+                lst["contacts"].append(contact)
+                existing.add(email); added += 1
+        except Exception as e:
+            messagebox.showerror(APP_NAME, f"Import failed:\n{e}")
+            return
+        self.store.save(); self.refresh_all()
+        messagebox.showinfo(APP_NAME, f"Imported {added} new contacts "
+                            f"({skipped} skipped: invalid or duplicate).")
+
+    def _add_contact(self):
+        lst = self._current_list()
+        if not lst:
+            return
+        email = simpledialog.askstring(APP_NAME, "Email address:")
+        if email and EMAIL_RE.match(email.strip()):
+            lst["contacts"].append(dict(
+                email=email.strip().lower(),
+                name=email.split("@")[0], company="", city="", country=""))
+            self.store.save(); self.refresh_all()
+        elif email:
+            messagebox.showerror(APP_NAME, "That does not look like a valid email.")
+
+    def _remove_contact(self):
+        lst = self._current_list()
+        sel = self.contact_tree.selection()
+        if lst and sel:
+            idx = sorted((int(x) for x in sel), reverse=True)
+            for i in idx:
+                if i < len(lst["contacts"]):
+                    del lst["contacts"][i]
+            self.store.save(); self.refresh_all()
+
+    def _validate_list(self):
+        lst = self._current_list()
+        if not lst:
+            return
+        black = {b.lower() for b in self.store.data["blacklist"]}
+        bad = [c for c in lst["contacts"] if not EMAIL_RE.match(c.get("email", ""))]
+        blocked = [c for c in lst["contacts"] if c["email"].lower() in black]
+        messagebox.showinfo(APP_NAME,
+            f"{len(lst['contacts'])} contacts\nValid format: "
+            f"{len(lst['contacts'])-len(bad)}\nInvalid format: {len(bad)}\n"
+            f"On blacklist: {len(blocked)}\n\nNote: this checks address "
+            "format and your blacklist. It cannot guarantee a mailbox "
+            "exists - only the receiving server knows that.")
+
+    def _filter_list(self):
+        # Group 5: non-destructive. The original list is kept; the
+        # filtered contacts go into a NEW list, only after a confirm
+        # dialog showing before -> after.
+        lst = self._current_list()
+        if not lst:
+            return
+        term = simpledialog.askstring(
+            APP_NAME, "Keep only contacts matching country or domain/TLD\n"
+                      "(e.g.  PK   or   .pk   or   gmail.com):\n"
+                      "This creates a NEW list — the original is kept.")
+        if not term:
+            return
+        t = term.strip().lower()
+        before = len(lst["contacts"])
+        kept = [c for c in lst["contacts"]
+                if t in (c.get("country", "").lower())
+                or c["email"].lower().endswith(t)
+                or t in c["email"].lower().split("@")[-1]]
+        if not messagebox.askyesno(
+                APP_NAME,
+                f"Filter '{lst['name']}' by '{term}'?\n\n"
+                f"Before: {before} contacts\nAfter: {len(kept)} contacts\n\n"
+                f"A new list will be created. The original list is kept."):
+            return
+        base_name = f"{lst['name']} (filtered: {term})"
+        name = base_name
+        n = 2
+        existing = {x["name"] for x in self.store.data["lists"]}
+        while name in existing:
+            name = f"{base_name} ({n})"; n += 1
+        self.store.data["lists"].append(dict(name=name, contacts=list(kept)))
+        self.store.save(); self.list_var.set(name); self.refresh_all()
+        messagebox.showinfo(APP_NAME,
+                            f"Created list '{name}' with {len(kept)} of "
+                            f"{before} contacts. Original list kept.")
+
+    # ---------------- Templates ------------------------------------
+    def _templates_tab(self):
+        cols = ("name", "subject", "format")
+        self.tpl_tree = ttk.Treeview(self.tab_templates, columns=cols,
+                                     show="headings", height=12)
+        for c, w in [("name", 220), ("subject", 480), ("format", 110)]:
+            self.tpl_tree.heading(c, text=c.title()); self.tpl_tree.column(c, width=w)
+        self.tpl_tree.pack(fill="both", expand=True)
+        bar = ttk.Frame(self.tab_templates); bar.pack(fill="x", pady=8)
+        ttk.Button(bar, text="New template", command=self._add_template).pack(side="left")
+        ttk.Button(bar, text="Edit", command=self._edit_template).pack(side="left", padx=6)
+        ttk.Button(bar, text="Delete", command=self._delete_template).pack(side="left")
+        ttk.Button(bar, text="Preview with first contact", command=self._preview_template).pack(side="left", padx=6)
+        ttk.Label(self.tab_templates, text="Placeholders: {name} {email} "
+                  "{company} {city} {country} - plus any column from your CSV.  "
+                  "Spintax: {Hello|Hi|Hey} picks one at random per email."
+                  ).pack(anchor="w")
+
+    def _refresh_templates(self):
+        if not hasattr(self, "tpl_tree"):
+            return
+        self.tpl_tree.delete(*self.tpl_tree.get_children())
+        for t in self.store.data["templates"]:
+            self.tpl_tree.insert("", "end", iid=t["id"], values=(
+                t.get("name", ""), t.get("subject", ""), t.get("format", "")))
+
+    def _preview_template(self):
+        # Group 5: render the selected template for the first contact
+        # of the first list, or a sample contact if there is no list.
+        t = self._selected_template()
+        if not t:
+            messagebox.showinfo(APP_NAME, "Select a template first."); return
+        contact = None
+        for lst in self.store.data["lists"]:
+            if lst.get("contacts"):
+                contact = lst["contacts"][0]; break
+        if contact is None:
+            contact = dict(email="sample@example.com", name="Sample",
+                           company="Sample Co", city="Lahore", country="PK")
+            note = "(sample contact — no list yet)"
+        else:
+            note = f"(first contact of '{lst['name']}')"
+        dlg = tk.Toplevel(self)
+        dlg.title(f"Preview — {t.get('name','')}")
+        ttk.Label(dlg, text=f"To: {contact.get('email','')}  {note}",
+                  padding=8).pack(anchor="w")
+        ttk.Label(dlg, text="Subject: " + personalise(t.get("subject", ""), contact),
+                  padding=8, wraplength=640).pack(anchor="w")
+        # v1.3: warn about unknown placeholders instead of deleting them.
+        _unk = sorted(set(find_unknown_placeholders(t.get("subject", ""), contact)) |
+                      set(find_unknown_placeholders(t.get("body", ""), contact)))
+        if _unk:
+            ttk.Label(dlg, text="Warning: unknown placeholders left as-is: " +
+                      ", ".join("{" + u + "}" for u in _unk),
+                      padding=8, wraplength=640, foreground="red").pack(anchor="w")
+        body = tk.Text(dlg, width=72, height=16, wrap="word")
+        body.pack(fill="both", expand=True, padx=8, pady=8)
+        body.insert("1.0", personalise(t.get("body", ""), contact))
+        body.config(state="disabled")
+        ttk.Button(dlg, text="Close", command=dlg.destroy).pack(pady=8)
+
+    def _selected_template(self):
+        sel = self.tpl_tree.selection()
+        return next((t for t in self.store.data["templates"]
+                     if sel and t["id"] == sel[0]), None)
+
+    def _add_template(self):
+        dlg = TemplateDialog(self)
+        if dlg.result:
+            dlg.result["id"] = f"t{int(time.time()*1000)}"
+            self.store.data["templates"].append(dlg.result)
+            self.store.save(); self.refresh_all()
+
+    def _edit_template(self):
+        t = self._selected_template()
+        if not t:
+            messagebox.showinfo(APP_NAME, "Select a template first."); return
+        dlg = TemplateDialog(self, t)
+        if dlg.result:
+            t.update(dlg.result); self.store.save(); self.refresh_all()
+
+    def _delete_template(self):
+        t = self._selected_template()
+        if t and messagebox.askyesno(APP_NAME, f"Delete template {t.get('name')}?"):
+            self.store.data["templates"].remove(t)
+            self.store.save(); self.refresh_all()
+
+    # ---------------- Blacklist ------------------------------------
+    def _blacklist_tab(self):
+        self.black_text = tk.Text(self.tab_black, height=18, wrap="none")
+        self.black_text.pack(fill="both", expand=True)
+        bar = ttk.Frame(self.tab_black); bar.pack(fill="x", pady=8)
+        ttk.Button(bar, text="Save blacklist", command=self._save_blacklist).pack(side="left")
+        ttk.Button(bar, text="Import TXT", command=self._import_blacklist).pack(side="left", padx=6)
+        ttk.Label(self.tab_black, text="One email per line. Blacklisted "
+                  "addresses are skipped in every campaign.").pack(anchor="w", pady=4)
+
+    def _refresh_blacklist(self):
+        if not hasattr(self, "black_text"):
+            return
+        self.black_text.delete("1.0", "end")
+        self.black_text.insert("1.0", "\n".join(self.store.data["blacklist"]))
+
+    def _save_blacklist(self):
+        raw = self.black_text.get("1.0", "end").splitlines()
+        self.store.data["blacklist"] = sorted(
+            {x.strip().lower() for x in raw if x.strip()})
+        self.store.save(); self.refresh_all()
+        messagebox.showinfo(APP_NAME, "Blacklist saved.")
+
+    def _import_blacklist(self):
+        path = filedialog.askopenfilename(filetypes=[("Text", "*.txt"), ("All", "*.*")])
+        if path:
+            with open(path, encoding="utf-8", errors="ignore") as f:
+                extra = [x.strip().lower() for x in f if x.strip()]
+            self.store.data["blacklist"] = sorted(
+                set(self.store.data["blacklist"]) | set(extra))
+            self.store.save(); self.refresh_all()
+
+    # ---------------- Campaigns / Send -----------------------------
+    def _send_tab(self):
+        form = ttk.Frame(self.tab_send); form.pack(fill="x")
+        ttk.Label(form, text="Campaign name:").grid(row=0, column=0, sticky="w", pady=3)
+        self.camp_name = ttk.Entry(form, width=44); self.camp_name.grid(row=0, column=1, sticky="w")
+        ttk.Label(form, text="Contact list:").grid(row=1, column=0, sticky="w", pady=3)
+        self.camp_list = ttk.Combobox(form, state="readonly", width=42)
+        self.camp_list.grid(row=1, column=1, sticky="w")
+        ttk.Label(form, text="Template:").grid(row=2, column=0, sticky="w", pady=3)
+        self.camp_tpl = ttk.Combobox(form, state="readonly", width=42)
+        self.camp_tpl.grid(row=2, column=1, sticky="w")
+        ttk.Label(form, text="Delay between emails (seconds):").grid(row=3, column=0, sticky="w", pady=3)
+        self.camp_delay = ttk.Entry(form, width=10); self.camp_delay.grid(row=3, column=1, sticky="w")
+        self.camp_delay.insert(0, str(self.store.data["settings"]["delay_seconds"]))
+        # Group 4: batch pause is now a visible per-campaign setting
+        # (replacing the hidden, never-enforced batch_size/batch_pause
+        # settings). 0 = off.
+        ttk.Label(form, text="Batch pause: pause (sec) after every N sends (0 = off):").grid(row=4, column=0, sticky="w", pady=3)
+        self.camp_batch_pause = ttk.Entry(form, width=10); self.camp_batch_pause.grid(row=4, column=1, sticky="w")
+        self.camp_batch_pause.insert(0, "0")
+        self.camp_batch_size = ttk.Entry(form, width=10)
+        self.camp_batch_size.insert(0, "50")
+        ttk.Label(form, text="Batch size (sends per batch):").grid(row=5, column=0, sticky="w", pady=3)
+        self.camp_batch_size.grid(row=5, column=1, sticky="w")
+        ttk.Label(form, text="Reply-To (optional, defaults to the sending server):").grid(row=6, column=0, sticky="w", pady=3)
+        self.camp_reply = ttk.Entry(form, width=44); self.camp_reply.grid(row=6, column=1, sticky="w")
+        ttk.Label(form, text="All SMTP servers are used in rotation. "
+                  "Servers at their official daily cap are skipped automatically."
+                  ).grid(row=7, column=0, columnspan=2, sticky="w", pady=4)
+        self.capacity_label = ttk.Label(self.tab_send, text="")
+        self.capacity_label.pack(anchor="w")
+        bar = ttk.Frame(self.tab_send); bar.pack(fill="x", pady=6)
+        ttk.Button(bar, text="Check capacity", command=self._check_capacity).pack(side="left")
+        ttk.Button(bar, text="Save campaign", command=self._save_campaign).pack(side="left", padx=6)
+        ttk.Button(bar, text="START SENDING", command=self._start_send).pack(side="left", padx=6)
+        ttk.Button(bar, text="Pause / Resume", command=self._pause_send).pack(side="left")
+        ttk.Button(bar, text="Stop", command=self._stop_send).pack(side="left", padx=6)
+        self.progress = ttk.Progressbar(self.tab_send, mode="determinate")
+        self.progress.pack(fill="x", pady=4)
+        self.send_log = tk.Text(self.tab_send, height=14, wrap="word")
+        self.send_log.pack(fill="both", expand=True)
+        saved = ttk.Frame(self.tab_send); saved.pack(fill="x", pady=4)
+        ttk.Label(saved, text="Saved campaigns:").pack(side="left")
+        self.camp_saved = ttk.Combobox(saved, state="readonly", width=42)
+        self.camp_saved.pack(side="left", padx=6)
+        ttk.Button(saved, text="Load", command=self._load_campaign).pack(side="left")
+
+    def _refresh_campaigns(self):
+        if not hasattr(self, "camp_list"):
+            return
+        self.camp_list["values"] = [x["name"] for x in self.store.data["lists"]]
+        self.camp_tpl["values"] = [t["name"] for t in self.store.data["templates"]]
+        self.camp_saved["values"] = [c["name"] for c in self.store.data["campaigns"]]
+
+    def _campaign_inputs(self):
+        lst = next((x for x in self.store.data["lists"]
+                    if x["name"] == self.camp_list.get()), None)
+        tpl = next((t for t in self.store.data["templates"]
+                    if t["name"] == self.camp_tpl.get()), None)
+        try:
+            delay = max(0, float(self.camp_delay.get()))
+        except Exception:
+            delay = 5
+        return lst, tpl, delay
+
+    def _sendable_contacts(self, lst):
+        # Group 4: count only contacts the sender will actually try.
+        black = {b.lower() for b in self.store.data["blacklist"]}
+        skip_black = self.store.data["settings"].get("skip_blacklist", True)
+        sendable, n_black, n_invalid = [], 0, 0
+        for c in lst.get("contacts", []):
+            email = (c.get("email", "") or "").strip()
+            if not EMAIL_RE.match(email):
+                n_invalid += 1; continue
+            if skip_black and email.lower() in black:
+                n_black += 1; continue
+            sendable.append(c)
+        return sendable, n_black, n_invalid
+
+    def _check_capacity(self):
+        # Group 4: count sendable contacts only; treat uncapped
+        # servers as "unknown — not counted" (never as automatic
+        # FITS); treat a 0 cap as blocked, not as "about N days".
+        lst, tpl, delay = self._campaign_inputs()
+        if not lst:
+            messagebox.showinfo(APP_NAME, "Pick a contact list first."); return
+        sendable, n_black, n_invalid = self._sendable_contacts(lst)
+        need = len(sendable)
+        caps = [self.store.remaining(s) for s in self.store.data["servers"]]
+        cap = sum(int(r or 0) for r in caps if r is not None)
+        uncapped = any(r is None for r in caps)
+        blocked = any(r == 0 for r in caps) and cap == 0 and not uncapped
+        eta_min = need * max(0.0, delay) / 60.0
+        _sample = sendable[0] if sendable else dict(email="sample@example.com", name="Sample")
+        _unk = sorted(set(find_unknown_placeholders(tpl.get("subject", ""), _sample)) |
+                      set(find_unknown_placeholders(tpl.get("body", ""), _sample)))
+        msg = (f"Recipients in list: {len(lst.get('contacts', []))}  "
+               f"Sendable: {need}  Skipped: {n_black} blacklisted, "
+               f"{n_invalid} invalid\nRemaining capacity today "
+               f"(capped servers): {cap}")
+        if _unk:
+            msg += ("\nWARNING: unknown placeholders in this template, left as-is: "
+                    + ", ".join("{" + u + "}" for u in _unk))
+        if uncapped:
+            msg += ("\nPlus: at least one server has no fixed cap set — "
+                    "its capacity is unknown and is NOT counted.")
+        if need == 0:
+            msg += "\n\nNothing sendable in this list."
+        elif blocked:
+            msg += "\n\nBLOCKED: all capped servers are at 0 today."
+        elif cap >= need:
+            msg += (f"\n\nThis campaign FITS within today's capacity. "
+                    f"Estimated time at {delay}s delay: ~{eta_min:.0f} min.")
+        else:
+            days = max(1, -(-need // max(cap, 1)))
+            msg += (f"\n\nThis campaign does NOT fit today on capped "
+                    f"servers. About {days} day(s) at today's capacity, "
+                    f"or add more SMTP servers.")
+            if uncapped:
+                msg += " (Uncapped server(s) may cover the rest — unknown.)"
+        self.capacity_label.config(text=msg.replace("\n", "  "))
+        messagebox.showinfo(APP_NAME, msg)
+
+    def _save_campaign(self):
+        lst, tpl, delay = self._campaign_inputs()
+        name = self.camp_name.get().strip()
+        if not (name and lst and tpl):
+            messagebox.showinfo(APP_NAME, "Give a name and pick a list + template.")
+            return
+        self.store.data["campaigns"] = [
+            c for c in self.store.data["campaigns"] if c["name"] != name]
+        self.store.data["campaigns"].append(dict(
+            name=name, list=lst["name"], template=tpl["name"], delay=delay,
+            reply_to=self.camp_reply.get().strip()))
+        self.store.save(); self.refresh_all()
+        messagebox.showinfo(APP_NAME, f"Campaign '{name}' saved.")
+
+    def _load_campaign(self):
+        c = next((x for x in self.store.data["campaigns"]
+                  if x["name"] == self.camp_saved.get()), None)
+        if c:
+            self.camp_name.delete(0, "end"); self.camp_name.insert(0, c["name"])
+            self.camp_list.set(c["list"]); self.camp_tpl.set(c["template"])
+            self.camp_delay.delete(0, "end"); self.camp_delay.insert(0, str(c["delay"]))
+            self.camp_reply.delete(0, "end"); self.camp_reply.insert(0, c.get("reply_to", ""))
+
+    # ---------------- Send engine (real SMTP, limits enforced) -----
+    def _flush_save(self):
+        # Group 2: write the batched log/progress to disk, if dirty.
+        if getattr(self, "_pending_saves", 0):
+            self.store.save()
+            self._pending_saves = 0
+
+    def _sleep_interruptible(self, seconds):
+        # Sleep in small chunks so Stop / Pause take effect quickly.
+        end = time.time() + max(0.0, float(seconds or 0))
+        while time.time() < end:
+            if self.send_state.get("stop"):
+                break
+            time.sleep(min(0.2, end - time.time()))
+
+    def _log(self, server, email, subject, status, error):
+        # Group 2: batch saves — append in memory, flush to disk
+        # every 20 log rows (or on campaign end / stop), instead of
+        # rewriting the whole mailforge_data.json on every email.
+        if status == "sent" and server:
+            self.store.record_sent(server)
+        self.store.data["log"].append(dict(
+            time=datetime.now().isoformat(timespec="seconds"),
+            server_id=server["id"] if server else "",
+            server=server.get("name", "") if server else "",
+            email=email, subject=subject, status=status, error=error))
+        self._pending_saves = getattr(self, "_pending_saves", 0) + 1
+        if self._pending_saves >= 20:
+            self._flush_save()
+
+    def _say(self, text):
+        self.send_log.insert("end", text + "\n"); self.send_log.see("end")
+
+    # -- campaign resume (Group 1) --------------------------------
+    def _progress(self, name):
+        return self.store.data.setdefault("campaign_progress", {}).get(name or "")
+    def _mark_progress_sent(self, name, email):
+        if not name:
+            return
+        prog = self.store.data.setdefault("campaign_progress", {}).setdefault(
+            name, dict(sent_emails=[], list="", template=""))
+        sent = prog.setdefault("sent_emails", [])
+        if email.lower() not in [e.lower() for e in sent]:
+            sent.append(email)
+    def _clear_progress(self, name):
+        if name:
+            self.store.data.setdefault("campaign_progress", {}).pop(name, None)
+
+    def _start_send(self):
+        if self.send_state["running"]:
+            messagebox.showinfo(APP_NAME, "A campaign is already running."); return
+        lst, tpl, delay = self._campaign_inputs()
+        servers = [s for s in self.store.data["servers"] if s.get("active", True)]
+        if not lst or not tpl:
+            messagebox.showinfo(APP_NAME, "Pick a contact list and a template."); return
+        if not servers:
+            messagebox.showinfo(APP_NAME, "Add at least one SMTP server first."); return
+        if not lst.get("contacts"):
+            messagebox.showinfo(APP_NAME, "That contact list is empty."); return
+        # Resume: if this campaign name already sent to some contacts,
+        # offer to continue from there instead of re-sending from the top.
+        camp_name = self.camp_name.get().strip()
+        resume_emails = set()
+        prog = self._progress(camp_name) if camp_name else None
+        already = prog.get("sent_emails", []) if prog else []
+        if already:
+            if messagebox.askyesno(
+                    APP_NAME,
+                    f"This campaign already sent to {len(already)} "
+                    f"contact(s).\n\nResume from where it stopped?\n"
+                    f"Yes = resume (skip those {len(already)}), "
+                    f"No = start over and send to everyone again."):
+                resume_emails = {e.lower() for e in already}
+            else:
+                self._clear_progress(camp_name)
+                self.store.save()
+        if camp_name:
+            # Keep a progress record even if the campaign was never saved.
+            p = self.store.data.setdefault("campaign_progress", {}).setdefault(
+                camp_name, dict(sent_emails=[], list="", template=""))
+            p["list"] = lst["name"]; p["template"] = tpl["name"]
+            self.store.save()
+        # Group 4: read the visible batch-pause fields here, on the
+        # main thread — the worker thread must not read Tk widgets.
+        try:
+            batch_size = int(self.camp_batch_size.get() or 0)
+        except Exception:
+            batch_size = 0
+        try:
+            batch_pause = float(self.camp_batch_pause.get() or 0)
+        except Exception:
+            batch_pause = 0.0
+        self.send_state = dict(running=True, paused=False, stop=False)
+        _reply_to = self.camp_reply.get().strip() if hasattr(self, "camp_reply") else ""
+        self.send_thread = threading.Thread(
+            target=self._send_worker,
+            args=(lst, tpl, delay, servers, camp_name, resume_emails,
+                  max(0, batch_size), max(0.0, batch_pause), _reply_to),
+            daemon=True)
+        self.send_thread.start()
+
+    def _pause_send(self):
+        if self.send_state["running"]:
+            self.send_state["paused"] = not self.send_state["paused"]
+            self._say("Paused." if self.send_state["paused"] else "Resumed.")
+
+    def _stop_send(self):
+        self.send_state["stop"] = True
+
+    def _send_worker(self, lst, tpl, delay, servers, camp_name="", resume_emails=None,
+                     batch_size=0, batch_pause=0.0, reply_to=""):
+        # Group 2: one reused SMTP connection per server (conns),
+        # cached daily counts via Store.sent_today(), batched saves
+        # via _log()/_flush_save(), throttled UI refresh.
+        # Group 3: transient failures retried via send_with_retry().
+        # Group 4: batch pause after every batch_size sends.
+        black = {b.lower() for b in self.store.data["blacklist"]}
+        skip_black = self.store.data["settings"].get("skip_blacklist", True)
+        contacts = list(lst.get("contacts", []))
+        total = len(contacts); done = sent = failed = skipped = resumed = 0
+        resume_emails = resume_emails or set()
+        sendable, n_black, n_invalid = self._sendable_contacts(lst)
+        idx = 0  # rotation pointer
+        last_send_per_server = {}
+        conns = {}
+        sent_since_batch = 0
+        self.after(0, lambda: self._say(
+            f"Starting: {total} recipients ({len(sendable)} sendable, "
+            f"{n_black} blacklisted, {n_invalid} invalid), "
+            f"{len(servers)} server(s), delay {delay}s. Official daily "
+            f"caps are enforced."))
+        try:
+            for contact in contacts:
+                while self.send_state["paused"] and not self.send_state["stop"]:
+                    time.sleep(0.4)
+                if self.send_state["stop"]:
+                    self.after(0, lambda: self._say(
+                        "Stopped by user. Progress saved - start the same "
+                        "campaign again to resume."))
+                    break
+                done += 1
+                email = contact.get("email", "")
+                if email.lower() in resume_emails:
+                    resumed += 1
+                    self.after(0, lambda d=done: self.progress.config(
+                        maximum=total, value=d))
+                    continue
+                if skip_black and email.lower() in black:
+                    skipped += 1
+                    self._log(None, email, tpl.get("subject", ""), "skipped-blacklist", "")
+                    continue
+                if not EMAIL_RE.match(email):
+                    skipped += 1
+                    self._log(None, email, tpl.get("subject", ""), "skipped-invalid", "")
+                    continue
+                # --- pick next server that is under its official cap -----
+                # Group 2: call remaining() once per candidate, not twice.
+                server = None
+                for _ in range(len(servers)):
+                    cand = servers[idx % len(servers)]; idx += 1
+                    left = self.store.remaining(cand)
+                    if left is None or left > 0:
+                        server = cand; break
+                if server is None:
+                    self.after(0, lambda: self._say(
+                        "ALL servers have reached their official daily limit. "
+                        "Campaign auto-paused - add another server or wait "
+                        "until tomorrow."))
+                    self._log(None, email, "", "paused-all-capped",
+                              "All SMTP servers at their official daily limit")
+                    break
+                # --- per-minute rate cap --------------------------------
+                pm = server.get("per_minute")
+                if pm:
+                    wait = 60.0 / float(pm) - (time.time() - last_send_per_server.get(server["id"], 0))
+                    if wait > 0:
+                        self._sleep_interruptible(min(wait, 60))
+                        if self.send_state["stop"]:
+                            break
+                # --- send, with retry for transient failures ------------
+                ok, err, attempts = send_with_retry(
+                    server, contact, tpl, conns,
+                    stop_check=lambda: self.send_state["stop"], reply_to=reply_to)
+                if ok:
+                    last_send_per_server[server["id"]] = time.time()
+                    sent += 1
+                    sent_since_batch += 1
+                    self._mark_progress_sent(camp_name, email)
+                    self._log(server, email, personalise(tpl.get("subject", ""), contact), "sent", "")
+                    self.after(0, lambda e=email, s=server: self._say(f"Sent -> {e}  via {s.get('name','')}"))
+                    # Group 4: batch pause (visible campaign setting).
+                    if (batch_size > 0 and batch_pause > 0
+                            and sent_since_batch >= batch_size
+                            and done < total and not self.send_state["stop"]):
+                        self.after(0, lambda: self._say(
+                            f"Batch pause: {batch_pause:g}s after "
+                            f"{batch_size} sends."))
+                        self._flush_save()
+                        self._sleep_interruptible(batch_pause)
+                        sent_since_batch = 0
+                else:
+                    failed += 1
+                    self._log(server, email, tpl.get("subject", ""), "failed", err)
+                    retry_note = f" (after {attempts} attempts)" if attempts > 1 else ""
+                    self.after(0, lambda e=email, err=err, rn=retry_note: self._say(f"FAILED -> {e}{rn}: {err}"))
+                # Group 2: refresh the server/dashboard counts at most
+                # every 20 emails, not after every single email.
+                if done % 20 == 0 or done >= total:
+                    self.after(0, lambda d=done: (
+                        self.progress.config(maximum=total, value=d),
+                        self._refresh_servers(), self._refresh_dashboard()))
+                else:
+                    self.after(0, lambda d=done: self.progress.config(
+                        maximum=total, value=d))
+                if delay:
+                    self._sleep_interruptible(delay)
+        finally:
+            for conn in list(conns.values()):
+                _close_conn(conn)
+            conns.clear()
+            self._flush_save()
+        self.send_state["running"] = False
+        completed = not self.send_state["stop"] and done >= total
+        if completed:
+            # Whole list walked: no resume needed next time.
+            self._clear_progress(camp_name)
+            self._flush_save()
+        self.after(0, lambda: (
+            self._say(f"Finished. Sent: {sent}  Failed: {failed}  "
+                      f"Skipped: {skipped}  Resumed (already sent): {resumed}"),
+            self.refresh_all()))
+
+    # ---------------- Send Limits tab ------------------------------
+    def _limits_tab(self):
+        cols = ("provider", "daily", "minute", "message", "notes")
+        tree = ttk.Treeview(self.tab_limits, columns=cols, show="headings", height=16)
+        for c, w in [("provider", 190), ("daily", 90), ("minute", 90),
+                     ("message", 100), ("notes", 520)]:
+            tree.heading(c, text=c.title()); tree.column(c, width=w)
+        tree.pack(fill="both", expand=True)
+        for p in PROVIDERS:
+            tree.insert("", "end", values=(
+                p["name"],
+                p["daily"] if p["daily"] is not None else "Per account / plan",
+                p["per_minute"] if p["per_minute"] else "-",
+                p["per_message"] if p["per_message"] else "-",
+                p["notes"]))
+        ttk.Label(self.tab_limits, wraplength=1000, text=(
+            "These are the providers' official published limits. The app "
+            "enforces the daily cap of the provider it detects for each "
+            "server you add. Where a provider publishes no fixed cap, or "
+            "your quota is account-specific (e.g. Amazon SES production), "
+            "enter your approved quota on that server - you can override "
+            "any auto-filled cap in the server editor if your account "
+            "has a higher approved limit. MailForge Pro by Tetra Technology."
+        )).pack(anchor="w", pady=8)
+
+    # ---------------- Reports / Log --------------------------------
+    def _reports_tab(self):
+        cols = ("time", "server", "email", "subject", "status", "error")
+        self.log_tree = ttk.Treeview(self.tab_reports, columns=cols,
+                                     show="headings", height=16)
+        for c, w in [("time", 150), ("server", 130), ("email", 210),
+                     ("subject", 240), ("status", 130), ("error", 220)]:
+            self.log_tree.heading(c, text=c.title()); self.log_tree.column(c, width=w)
+        self.log_tree.pack(fill="both", expand=True)
+        search_row = ttk.Frame(self.tab_reports); search_row.pack(fill="x", pady=(4, 0))
+        ttk.Label(search_row, text="Search log:").pack(side="left")
+        self.log_search_var = tk.StringVar()
+        self.log_search = ttk.Entry(search_row, textvariable=self.log_search_var, width=40)
+        self.log_search.pack(side="left", padx=6)
+        self.log_search.bind("<KeyRelease>", lambda e: self._refresh_log())
+        bar = ttk.Frame(self.tab_reports); bar.pack(fill="x", pady=8)
+        ttk.Button(bar, text="Refresh", command=self._refresh_log).pack(side="left")
+        ttk.Button(bar, text="Export report to CSV (Excel)", command=self._export_csv).pack(side="left", padx=6)
+        ttk.Button(bar, text="Clear log", command=self._clear_log).pack(side="left")
+
+    def _refresh_log(self):
+        if not hasattr(self, "log_tree"):
+            return
+        self.log_tree.delete(*self.log_tree.get_children())
+        # v1.3 search: filter by recipient / server / subject / status / error.
+        _q = (self.log_search_var.get() if hasattr(self, "log_search_var") else "").strip().lower()
+        _rows = self.store.data["log"]
+        if _q:
+            _rows = [r for r in _rows if _q in " ".join(str(r.get(k, "")) for k in
+                        ("time", "server", "email", "subject", "status", "error")).lower()]
+        for r in _rows[-2000:]:
+            self.log_tree.insert("", "end", values=(
+                r.get("time", ""), r.get("server", ""), r.get("email", ""),
+                r.get("subject", ""), r.get("status", ""), r.get("error", "")))
+
+    def _export_csv(self):
+        path = filedialog.asksaveasfilename(
+            defaultextension=".csv", filetypes=[("CSV", "*.csv")],
+            initialfile=f"mailforge-report-{date.today().isoformat()}.csv")
+        if not path:
+            return
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow([f"MailForge Pro report - {APP_COPYRIGHT}"])
+            w.writerow(["time", "server", "email", "subject", "status", "error"])
+            for r in self.store.data["log"]:
+                w.writerow([r.get(k, "") for k in
+                            ("time", "server", "email", "subject", "status", "error")])
+        messagebox.showinfo(APP_NAME, f"Report saved:\n{path}")
+
+    def _clear_log(self):
+        if messagebox.askyesno(APP_NAME, "Clear the whole send log? "
+                               "Today's sent counts are kept separately, "
+                               "so clearing the log does NOT reset them."):
+            self.store.data["log"] = []; self.store.save(); self.refresh_all()
+
+# ------------------------------------------------------------------
+# Dialogs
+# ------------------------------------------------------------------
+class ServerDialog(tk.Toplevel):
+    FIELDS = [
+        ("name", "Server name (e.g. My Gmail)"),
+        ("host", "SMTP host (e.g. smtp.gmail.com)"),
+        ("port", "Port (587 STARTTLS / 465 SSL / 25)"),
+        ("username", "Username / login email"),
+        ("password", "Password / App Password"),
+        ("from_email", "From email"),
+        ("from_name", "From name"),
+        ("daily_limit", "Daily limit (auto-filled from provider, editable)"),
+        ("per_minute", "Per-minute limit (optional)"),
+    ]
+    def __init__(self, parent, server=None):
+        super().__init__(parent)
+        self.title("SMTP server")
+        self.result = None
+        self.entries = {}
+        row = 0
+        for key, label in self.FIELDS:
+            ttk.Label(self, text=label).grid(row=row, column=0, sticky="w", padx=8, pady=3)
+            show = "*" if key == "password" else ""
+            e = ttk.Entry(self, width=46, show=show)
+            e.grid(row=row, column=1, padx=8, pady=3)
+            if server and server.get(key) is not None:
+                val = server.get(key)
+                if key == "password" and str(val).startswith("DPAPI:"):
+                    val = dpapi_decrypt(val) or ""
+                e.insert(0, str(val))
+            self.entries[key] = e; row += 1
+        # Group 3: warn about plain-text storage right where the
+        # password is entered, not only in the README.
+        ttk.Label(self, wraplength=520, text=(
+            "On Windows, passwords are encrypted with Windows DPAPI when "
+            "saved. On macOS / Linux they are stored in plain text in "
+            "mailforge_data.json — keep that file private, never share it, "
+            "and use an App Password, not your main password.")).grid(
+                row=row, column=0, columnspan=2, padx=8, pady=4); row += 1
+        ttk.Label(self, text="Security").grid(row=row, column=0, sticky="w", padx=8, pady=3)
+        self.security = ttk.Combobox(self, values=["STARTTLS", "SSL", "None"],
+                                     state="readonly", width=43)
+        self.security.set((server or {}).get("security", "STARTTLS"))
+        self.security.grid(row=row, column=1, padx=8, pady=3); row += 1
+        # Group 4: explicit provider / tier picker. "Auto-detect" is
+        # the default; picking a tier fills its official cap, so a
+        # Google Workspace account on smtp.gmail.com can be 2,000/day
+        # instead of Gmail free's 500/day.
+        ttk.Label(self, text="Provider / tier (explicit)").grid(row=row, column=0, sticky="w", padx=8, pady=3)
+        self.provider_var = tk.StringVar(value="Auto-detect")
+        self.provider_box = ttk.Combobox(
+            self, textvariable=self.provider_var,
+            values=["Auto-detect"] + [p["name"] for p in PROVIDERS],
+            state="readonly", width=43)
+        self.provider_box.grid(row=row, column=1, padx=8, pady=3); row += 1
+        self.provider_box.bind("<<ComboboxSelected>>",
+                               lambda e: self._on_provider_pick())
+        self._provider_manual = False
+        self._provider = (server or {}).get("provider", "Custom / Own server")
+        if self._provider in [p["name"] for p in PROVIDERS]:
+            self.provider_var.set(self._provider)
+            self._provider_manual = True
+        self.provider_label = ttk.Label(self, text="")
+        self.provider_label.grid(row=row, column=0, columnspan=2, padx=8, pady=4); row += 1
+        self.entries["host"].bind("<FocusOut>", lambda e: self._autodetect())
+        self.entries["username"].bind("<FocusOut>", lambda e: self._autodetect())
+        if not server:
+            self.entries["port"].insert(0, "587")
+        bar = ttk.Frame(self); bar.grid(row=row, column=0, columnspan=2, pady=10)
+        ttk.Button(bar, text="Detect provider", command=self._autodetect).pack(side="left")
+        ttk.Button(bar, text="Save", command=self._save).pack(side="left", padx=8)
+        ttk.Button(bar, text="Cancel", command=self.destroy).pack(side="left")
+        self.grab_set(); self.wait_window()
+
+    def _on_provider_pick(self):
+        # Group 4: an explicit tier pick fills its official cap
+        # immediately (overwriting the auto-detected cap), because
+        # that is what the user just asked for.
+        name = self.provider_var.get()
+        p = next((x for x in PROVIDERS if x["name"] == name), None)
+        if p is None:
+            self._provider_manual = False
+            self._autodetect()
+            return
+        self._provider_manual = True
+        self._provider = p["name"]
+        self.provider_label.config(text=f"Provider: {p['name']} - {p['notes']}")
+        for key, val in (("daily_limit", p["daily"]),
+                         ("per_minute", p["per_minute"])):
+            e = self.entries[key]
+            e.delete(0, "end")
+            if val is not None:
+                e.insert(0, str(val))
+
+    def _autodetect(self):
+        # Group 4: do not overwrite an explicit tier pick.
+        if getattr(self, "_provider_manual", False):
+            return
+        p = detect_provider(self.entries["host"].get(), self.entries["username"].get())
+        self.provider_label.config(text=f"Provider: {p['name']} - {p['notes']}")
+        if hasattr(self, "provider_var"):
+            self.provider_var.set(p["name"])
+        if p["daily"] is not None and not self.entries["daily_limit"].get().strip():
+            self.entries["daily_limit"].insert(0, str(p["daily"]))
+        if p["per_minute"] and not self.entries["per_minute"].get().strip():
+            self.entries["per_minute"].insert(0, str(p["per_minute"]))
+        self._provider = p["name"]
+
+    def _save(self):
+        def num(key):
+            v = self.entries[key].get().strip()
+            return int(v) if v.isdigit() else None
+        host = self.entries["host"].get().strip()
+        if not host:
+            messagebox.showerror(APP_NAME, "SMTP host is required.", parent=self)
+            return
+        security = self.security.get()
+        username = self.entries["username"].get().strip()
+        # Group 3: plain-text login needs explicit confirmation here,
+        # and is still refused by smtp_connect() unless this flag is set.
+        allow_plain = False
+        if security == "None" and username:
+            if not messagebox.askyesno(
+                    APP_NAME,
+                    "Security 'None' will send your password UNENCRYPTED "
+                    "over plain SMTP.\n\nUse STARTTLS (port 587) or SSL "
+                    "(port 465) instead if your provider supports it.\n\n"
+                    "Save anyway with plain-text login?",
+                    parent=self):
+                return
+            allow_plain = True
+        if getattr(self, "_provider_manual", False):
+            # Explicit tier: caps were filled on pick; keep them.
+            pass
+        else:
+            self._autodetect()
+        self.result = dict(
+            name=self.entries["name"].get().strip() or host,
+            host=host, port=num("port") or 587,
+            username=username,
+            password=self.entries["password"].get(),
+            from_email=self.entries["from_email"].get().strip(),
+            from_name=self.entries["from_name"].get().strip(),
+            daily_limit=num("daily_limit"), per_minute=num("per_minute"),
+            security=security, active=True, allow_plain_login=allow_plain,
+            provider=getattr(self, "_provider", "Custom / Own server"))
+        self.destroy()
+
+class TemplateDialog(tk.Toplevel):
+    def __init__(self, parent, template=None):
+        super().__init__(parent)
+        self.title("Template"); self.result = None
+        ttk.Label(self, text="Template name").grid(row=0, column=0, sticky="w", padx=8, pady=3)
+        self.name_e = ttk.Entry(self, width=60); self.name_e.grid(row=0, column=1, padx=8, pady=3)
+        ttk.Label(self, text="Subject").grid(row=1, column=0, sticky="w", padx=8, pady=3)
+        self.subj_e = ttk.Entry(self, width=60); self.subj_e.grid(row=1, column=1, padx=8, pady=3)
+        ttk.Label(self, text="Format").grid(row=2, column=0, sticky="w", padx=8, pady=3)
+        self.fmt = ttk.Combobox(self, values=["Plain text", "HTML"],
+                                state="readonly", width=58)
+        self.fmt.set("Plain text"); self.fmt.grid(row=2, column=1, padx=8, pady=3)
+        ttk.Label(self, text="Reply-To (optional)").grid(row=3, column=0, sticky="w", padx=8, pady=3)
+        self.reply_e = ttk.Entry(self, width=60); self.reply_e.grid(row=3, column=1, padx=8, pady=3)
+        ttk.Label(self, text="Body").grid(row=4, column=0, sticky="nw", padx=8, pady=3)
+        self.body = tk.Text(self, width=72, height=16); self.body.grid(row=4, column=1, padx=8, pady=3)
+        if template:
+            self.name_e.insert(0, template.get("name", ""))
+            self.subj_e.insert(0, template.get("subject", ""))
+            self.fmt.set(template.get("format", "Plain text"))
+            self.reply_e.insert(0, template.get("reply_to", ""))
+            self.body.insert("1.0", template.get("body", ""))
+        else:
+            self.body.insert("1.0", "Hello {name},\n\nWrite your message here.\n\nBest regards")
+        bar = ttk.Frame(self); bar.grid(row=5, column=0, columnspan=2, pady=10)
+        ttk.Button(bar, text="Save", command=self._save).pack(side="left")
+        ttk.Button(bar, text="Cancel", command=self.destroy).pack(side="left", padx=8)
+        self.grab_set(); self.wait_window()
+
+    def _save(self):
+        if not self.name_e.get().strip():
+            messagebox.showerror(APP_NAME, "Template name is required.", parent=self)
+            return
+        self.result = dict(name=self.name_e.get().strip(),
+                           subject=self.subj_e.get(),
+                           format=self.fmt.get(),
+                           reply_to=self.reply_e.get().strip(),
+                           body=self.body.get("1.0", "end").rstrip())
+        self.destroy()
+
+def main():
+    app = App()
+    app.mainloop()
+
+if __name__ == "__main__":
+    main()

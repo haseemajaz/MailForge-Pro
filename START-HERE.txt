@@ -1,0 +1,53 @@
+MailForge Pro v1.3.0 by Tetra Technology
+=========================================
+Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
+
+This is YOUR product now - MailForge Pro, not Atlas.
+Unzip this folder to a folder on your PC first - do NOT run the
+app from inside the zip.
+
+WHAT IS INSIDE
+--------------
+mailforge-pro.py        The app itself (v1.3.0, 1,959 lines)
+                        Python 3.9+, standard library only, no pip installs.
+                        Sends for REAL via your own SMTP servers.
+RUN.bat                 Windows launcher - double-click this to start.
+README-FIRST-RUN.txt    First-run guide: Python, App Passwords, test send.
+CHANGELOG-v1.3.txt      What changed in v1.3, and what v1.1 / v1.2 fixed.
+LICENSE                 Apache License 2.0 - Tetra Technology.
+SEND-LIMITS.txt         Official provider send limits (15 tiers).
+SETTINGS.txt            Where your data lives, backup/restore, DPAPI passwords.
+sample-contacts.csv     Small sample list to test importing (fictional people).
+sample-template.txt     Sample template with {name} {company} and spintax.
+mailforge_data.example.json
+                        Example of the settings/data file the app creates.
+                        EXAMPLE ONLY - the app creates the real
+                        mailforge_data.json on first run.
+
+QUICK START (Windows)
+---------------------
+1. Unzip this folder, e.g. Documents\MailForge\
+2. Check Python: press Win+R, type cmd, run: py --version
+   Need Python 3.9+. If missing, install from python.org and tick
+   "Add Python to PATH" (not the Microsoft Store version).
+3. Double-click RUN.bat, or run: py mailforge-pro.py
+4. Dashboard shows the first-run checklist.
+   Add a server > Test connection > Send test email to yourself.
+   Only then import a list and start a campaign.
+5. For Gmail / Outlook use an App Password, not your normal password.
+   See README-FIRST-RUN.txt step 4.
+
+MOVING FROM THE OLD ATLAS VERSION
+---------------------------------
+If you have an old atlas_data.json in the same folder as the new
+mailforge-pro.py, MailForge Pro will load it once and save it as
+mailforge_data.json. Your old file is kept, not deleted.
+
+YOUR DATA
+---------
+The app creates mailforge_data.json next to mailforge-pro.py.
+It holds your servers, lists, templates, campaigns, blacklist
+and send log. On Windows, SMTP passwords are now encrypted with
+Windows DPAPI (see SETTINGS.txt). On other systems they are still
+plain text - keep the file private and never share or upload it.
+Use Dashboard > Backup data to back it up.

@@ -1,0 +1,25 @@
+{
+  "servers": [
+    {
+      "host": "smtp.gmail.com",
+      "port": 587,
+      "security": "STARTTLS",
+      "username": "you@gmail.com",
+      "password": "YOUR-16-CHAR-APP-PASSWORD-HERE-NO-SPACES",
+      "provider": "Gmail (free)",
+      "daily_limit": 500,
+      "per_minute": null,
+      "per_message": 500
+    }
+  ],
+  "lists": [],
+  "templates": [],
+  "campaigns": [],
+  "blacklist": [],
+  "log": [],
+  "daily_counts": {},
+  "campaign_progress": {},
+  "onboarding": {"tested": false, "test_sent": false},
+  "settings": {"delay_seconds": 5, "skip_blacklist": true, "theme": "light"},
+  "_note": "EXAMPLE ONLY. Copyright (c) 2026 Tetra Technology. The app creates the real mailforge_data.json on first run."
+}

@@ -1,0 +1,10 @@
+# MailForge Pro local data — contains SMTP servers, lists and passwords. NEVER commit.
+mailforge_data.json
+mailforge_data.json.bak
+mailforge_data.json.corrupt-*
+mailforge-backup-*.json
+atlas_data.json
+
+# Python
+__pycache__/
+*.py[cod]

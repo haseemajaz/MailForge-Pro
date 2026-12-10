@@ -1,0 +1,68 @@
+MailForge Pro - Changelog
+Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
+==========================================================
+
+v1.3.0 (2026-12-10) - MailForge Pro - rename + new features
+------------------------------------------------------------
+RENAME / OWN PRODUCT:
+- Renamed everything from Atlas Email Sender to MailForge Pro
+  by Tetra Technology. App title, file name, data file
+  (mailforge_data.json), zip, guides, test email, reports.
+- Removed all Atlas / Narayan IT references. The only "atlas"
+  strings left in the code are the two migration notes for
+  loading an old atlas_data.json once.
+- Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
+  Added to the file header, Dashboard footer, Help > About,
+  Reports CSV export, and LICENSE.txt (proprietary licence at the time; see licence change below).
+
+NEW IN v1.3:
+- Password protection (Windows): SMTP passwords are encrypted
+  with Windows DPAPI on save, and decrypted only when sending.
+  Plain passwords found in an old data file are migrated to
+  DPAPI on Windows. On non-Windows, plain storage remains with
+  the in-app warning. DPAPI was NOT tested on a real Windows PC
+  in this build - on first save on your PC, check that passwords
+  in mailforge_data.json start with DPAPI:
+- Search: search boxes on Contacts and on Reports / Log.
+- Dashboard refresh: progress bars for total daily capacity and
+  per-server usage, sent today / remaining shown clearly,
+  Light / Dark theme toggle (saved in settings).
+- Unknown placeholders: {nmae} and other typos are no longer
+  silently deleted. They stay visible, and Preview / campaign
+  check warns you and lists them.
+- Deliverability headers: Reply-To (per-template / per-campaign,
+  defaults to the sending address) and List-Unsubscribe
+  (mailto: sender) added to every message.
+- Backup / Restore: Dashboard buttons to back up all data to a
+  timestamped file, and to restore a backup with a safety copy
+  of the current data first.
+
+v1.2.0 (2026-12-07) - Groups 2-5
+----------------------------------
+Batched saves, one reused SMTP connection per server, cached daily
+counts, plain-text login refused unless confirmed, retries up to
+3 times, in-app plain-text password warning, visible per-campaign
+batch pause, capacity counting only sendable contacts, explicit
+Workspace provider pick (2,000/day), first-run checklist, template
+preview, non-destructive country filter.
+
+v1.1.0 (2026-12-07) - Group 1
+-------------------------------
+Resume campaigns, daily caps that cannot be reset by Clear Log or
+by deleting/re-adding a server, atomic saves with .bak restore.
+
+v1.0.0 (2026-12-05)
+--------------------
+First PC delivery: real SMTP sending, unlimited servers with
+rotation, TXT/CSV import, templates, campaigns, official limits,
+blacklist, reports / CSV export.
+
+Not yet verified on a real PC: live SMTP send, and DPAPI round-trip
+on Windows. Test those two first on your PC before a big campaign.
+
+Licence change (2026-12-11) - public release
+--------------------------------------------
+At the owner's decision, MailForge Pro was relicensed from the
+proprietary licence above to the Apache License, Version 2.0 for
+its public GitHub release. Copyright (c) 2026 Tetra Technology.
+See LICENSE and NOTICE.
