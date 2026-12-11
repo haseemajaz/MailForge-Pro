@@ -66,11 +66,15 @@ import ssl
 import sys
 import threading
 import time
-import tkinter as tk
 from datetime import date, datetime
 from email.message import EmailMessage
 from email.utils import formataddr
-from tkinter import filedialog, messagebox, simpledialog, ttk
+try:
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, simpledialog, ttk
+except Exception:  # headless test/CI environments without Tk
+    tk = None
+    filedialog = messagebox = simpledialog = ttk = None
 
 APP_NAME = "MailForge Pro"
 APP_COPYRIGHT = "Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0."
@@ -78,7 +82,7 @@ APP_OWNER = "Tetra Technology"
 APP_VERSION = "1.3.0"  # Group 1: resume + cap-reset hole + atomic save; Groups 2-5: batched saves, connection reuse, cached counts, TLS-only login, retry, provider picker, capacity fix, onboarding, template preview, non-destructive filter
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.path.join(BASE_DIR, "mailforge_data.json")
-LEGACY_DATA_FILE = os.path.join(BASE_DIR, "mailforge_data.json")  # v1.0-v1.2 name, migrated on load
+LEGACY_DATA_FILE = os.path.join(BASE_DIR, "atlas_data.json")  # pre-rename name, migrated on load (T1)
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]{2,}$")
 
 # ------------------------------------------------------------------
@@ -422,9 +426,15 @@ class Store:
         return value
     def remaining(self, server):
         cap = server.get("daily_limit")
-        if not cap:
+        if cap is None or cap == "":
             return None  # no fixed cap set
-        return max(0, int(cap) - self.sent_today(server))
+        try:
+            cap = int(cap)
+        except (TypeError, ValueError):
+            return 0  # unreadable cap: block rather than uncap (T8)
+        if cap <= 0:
+            return 0  # 0 means blocked, never unlimited (T8)
+        return max(0, cap - self.sent_today(server))
 
 # ------------------------------------------------------------------
 # Real SMTP sending
@@ -439,7 +449,13 @@ def smtp_connect(server):
     (some local / no-auth servers), but no password is ever sent.
     """
     host, port = server["host"], int(server.get("port") or 587)
-    security = (server.get("security") or "STARTTLS").upper()
+    security = str(server.get("security") or "STARTTLS").strip().upper()
+    if security not in ("STARTTLS", "SSL", "NONE"):
+        # T3: never fall through to a cleartext login on a typo or
+        # hand-edited/restored value.
+        raise ValueError(
+            f"Unknown SMTP security {server.get('security')!r}. "
+            "Use STARTTLS (port 587), SSL (port 465) or None.")
     # Refuse BEFORE opening any connection: no point connecting
     # to a server we will not log in to.
     if (security == "NONE" and server.get("username")
@@ -552,6 +568,13 @@ def send_with_retry(server, contact, template, conns, stop_check=None, max_attem
                 time.sleep(0.2)
     return False, last_err, max_attempts
 
+def csv_safe_cell(value):
+    """Neutralise spreadsheet formula injection in exported CSV (T19)."""
+    text = "" if value is None else str(value)
+    if text.lstrip()[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + text
+    return text
+
 def build_message(server, contact, template, reply_to=None):
     msg = EmailMessage()
     from_email = server.get("from_email") or server.get("username", "")
@@ -600,7 +623,7 @@ def test_server(server):
 # ------------------------------------------------------------------
 # Main window
 # ------------------------------------------------------------------
-class App(tk.Tk):
+class App(tk.Tk if tk is not None else object):
     def __init__(self):
         super().__init__()
         self.title(f"{APP_NAME}  v{APP_VERSION}")
@@ -1030,11 +1053,14 @@ class App(tk.Tk):
         contacts = lst.get("contacts", []) if lst else []
         # v1.3 search: filter displayed contacts by email/name/company/city/country.
         q = (self.contact_search_var.get() if hasattr(self, "contact_search_var") else "").strip().lower()
+        indexed = list(enumerate(contacts))  # (index in FULL list, contact)
         if q:
-            contacts = [c for c in contacts
-                        if q in " ".join(str(c.get(k, "")) for k in
-                                         ("email", "name", "company", "city", "country")).lower()]
-        for i, c in enumerate(contacts[:2000]):
+            indexed = [(i, c) for i, c in indexed
+                       if q in " ".join(str(c.get(k, "")) for k in
+                                        ("email", "name", "company", "city", "country")).lower()]
+        contacts = [c for _i, c in indexed]
+        for i, c in indexed[:2000]:  # T2: iid = full-list index, so
+            # deletion under a search filter removes the shown person.
             self.contact_tree.insert("", "end", iid=str(i), values=(
                 c.get("email", ""), c.get("name", ""),
                 c.get("company", ""), c.get("country", "")))
@@ -1752,7 +1778,7 @@ class App(tk.Tk):
             w.writerow([f"MailForge Pro report - {APP_COPYRIGHT}"])
             w.writerow(["time", "server", "email", "subject", "status", "error"])
             for r in self.store.data["log"]:
-                w.writerow([r.get(k, "") for k in
+                w.writerow([csv_safe_cell(r.get(k, "")) for k in
                             ("time", "server", "email", "subject", "status", "error")])
         messagebox.showinfo(APP_NAME, f"Report saved:\n{path}")
 
@@ -1765,7 +1791,7 @@ class App(tk.Tk):
 # ------------------------------------------------------------------
 # Dialogs
 # ------------------------------------------------------------------
-class ServerDialog(tk.Toplevel):
+class ServerDialog(tk.Toplevel if tk is not None else object):
     FIELDS = [
         ("name", "Server name (e.g. My Gmail)"),
         ("host", "SMTP host (e.g. smtp.gmail.com)"),
@@ -1911,7 +1937,7 @@ class ServerDialog(tk.Toplevel):
             provider=getattr(self, "_provider", "Custom / Own server"))
         self.destroy()
 
-class TemplateDialog(tk.Toplevel):
+class TemplateDialog(tk.Toplevel if tk is not None else object):
     def __init__(self, parent, template=None):
         super().__init__(parent)
         self.title("Template"); self.result = None
