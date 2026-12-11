@@ -480,44 +480,60 @@ def smtp_connect(server):
         conn.login(server["username"], resolve_password(server))
     return conn
 
+def _smtp_code(err):
+    """SMTP reply code from the exception itself, never scraped from
+    message text (T10: a port/date/address fragment must not be
+    mistaken for a reply code)."""
+    code = getattr(err, "smtp_code", None)
+    if isinstance(code, int):
+        return code
+    if isinstance(err, smtplib.SMTPRecipientsRefused) and err.recipients:
+        codes = [v[0] for v in err.recipients.values()
+                 if isinstance(v, (tuple, list)) and v]
+        return codes[0] if codes else None
+    return None
+
 def _friendly_error(err):
-    """Map a raw SMTP error to a short, actionable message."""
-    text = str(err)
-    low = text.lower()
-    if "535" in text or "authentication failed" in low or "bad credentials" in low:
+    """Map a raw SMTP error to a short, actionable message (T10:
+    classified by exception type / smtp_code, not substrings)."""
+    code = _smtp_code(err)
+    if code == 535 or isinstance(err, smtplib.SMTPAuthenticationError):
         return ("Wrong password / App Password (535). Use an App "
                 "Password, not your normal password, and check for "
                 "extra spaces.")
-    if "550" in text:
-        return "Mailbox not found / rejected by the server (550)."
-    if "421" in text or "451" in text or "450" in text:
-        return ("Temporary server failure (4xx). This is retried "
+    if code in (550, 551, 553):
+        return f"Mailbox not found / rejected by the server ({code})."
+    if code is not None and 400 <= code < 500:
+        return (f"Temporary server failure ({code}). This is retried "
                 "automatically a few times before it is marked failed.")
-    if "timed out" in low or "timeout" in low:
+    if code is not None and code >= 500:
+        return f"Server refused the message ({code}): {err}"
+    if isinstance(err, (TimeoutError,)) or "timed out" in str(err).lower():
         return "Connection timed out — check host, port and firewall."
-    if "connection refused" in low or "name or service not known" in low or "nodename nor servname" in low:
+    if isinstance(err, (ConnectionRefusedError,)):
         return "Could not reach the server — check host and port."
-    return text
+    if isinstance(err, smtplib.SMTPServerDisconnected):
+        return "Server closed the connection (idle timeout or drop)."
+    return str(err)
+
+def _is_disconnect_error(err):
+    return isinstance(err, (smtplib.SMTPServerDisconnected,
+                            ConnectionResetError, BrokenPipeError,
+                            ConnectionAbortedError))
 
 def _is_transient_error(err):
-    """True for failures worth retrying: 4xx codes, timeouts and
-    temporary network errors. 5xx codes are permanent."""
-    text = str(err)
-    low = text.lower()
-    import re as _re
-    m = _re.search(r"\b(\d{3})\b", text)
-    if m:
-        code = int(m.group(1))
-        if 400 <= code < 500:
-            return True
-        if code >= 500:
-            return False
-    for marker in ("timed out", "timeout", "connection reset",
-                   "temporarily", "try again", "rate limit",
-                   "too many", "service unavailable", "421", "451", "450"):
-        if marker in low:
-            return True
-    return False
+    """True for failures worth retrying: SMTP 4xx, disconnects,
+    timeouts and temporary network errors. 5xx is permanent (T9/T10)."""
+    code = _smtp_code(err)
+    if code is not None:
+        return 400 <= code < 500
+    if _is_disconnect_error(err):
+        return True
+    if isinstance(err, (TimeoutError, ConnectionError, OSError)):
+        return not isinstance(err, ConnectionRefusedError)
+    low = str(err).lower()
+    return any(m in low for m in ("temporarily", "try again",
+                                  "rate limit", "too many"))
 
 def _close_conn(conn):
     try:
@@ -558,6 +574,9 @@ def send_with_retry(server, contact, template, conns, stop_check=None, max_attem
             return True, "", attempt
         except Exception as e:
             last_err = _friendly_error(e)
+            # T9: a stale cached connection dropped by the server is
+            # retried once on a fresh connection (send_via_cached has
+            # already dropped it), instead of failing that recipient.
             if attempt >= max_attempts or not _is_transient_error(e):
                 return False, last_err, attempt
             wait = 2.0 if attempt == 1 else 5.0
@@ -567,6 +586,36 @@ def send_with_retry(server, contact, template, conns, stop_check=None, max_attem
                     return False, last_err + " (stopped during retry wait)", attempt
                 time.sleep(0.2)
     return False, last_err, max_attempts
+
+def capacity_plan(need, remaining_today, full_daily_cap, delay=0,
+                  per_minute_total=None, batch_size=0, batch_pause=0):
+    """Honest capacity maths (T15). Returns (days, eta_minutes):
+    days counts today plus full-cap days for the overflow, ETA uses
+    the slowest of delay / aggregate per-minute rate, plus batch
+    pauses. days is None when there is no capped capacity at all."""
+    need = max(0, int(need))
+    if need == 0:
+        return 0, 0.0
+    if remaining_today is not None and need <= remaining_today:
+        days = 1
+    elif full_daily_cap:
+        overflow = need - max(0, int(remaining_today or 0))
+        days = 1 + -(-overflow // int(full_daily_cap))
+    else:
+        days = None
+    per_msg = max(0.0, float(delay or 0))
+    if per_minute_total:
+        per_msg = max(per_msg, 60.0 / float(per_minute_total))
+    eta = need * per_msg / 60.0
+    if batch_size and batch_pause:
+        eta += ((need - 1) // int(batch_size)) * float(batch_pause) / 60.0
+    return days, eta
+
+def progress_key(name, list_name="", template_name=""):
+    """Resume identity (T5): campaign name + list + template, so
+    reusing a name with a different list never skips people."""
+    return "|".join(str(x or "").strip().lower()
+                    for x in (name, list_name, template_name))
 
 def csv_safe_cell(value):
     """Neutralise spreadsheet formula injection in exported CSV (T19)."""
@@ -633,10 +682,23 @@ class App(tk.Tk if tk is not None else object):
         self._apply_theme()
         self.send_thread = None
         self.send_state = dict(running=False, paused=False, stop=False)
-        self._pending_saves = 0  # Group 2: flush Store.save() in batches
+        self._pending_saves = 0
+        self._last_flush = time.time()  # T4: flush at least every ~5s
         self._last_ui_refresh = 0.0
         self._build_ui()
         self.refresh_all()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _on_close(self):
+        # T4: never lose log/cap/progress by closing mid-campaign.
+        if self.send_state.get("running"):
+            if not messagebox.askyesno(
+                    APP_NAME, "A campaign is still sending. Stop it and "
+                    "close? Progress is saved, so you can resume later."):
+                return
+            self.send_state["stop"] = True
+        self._flush_save(force=True)
+        self.destroy()
 
     def _build_ui(self):
         top = ttk.Frame(self, padding=10)
@@ -989,7 +1051,7 @@ class App(tk.Tk if tk is not None else object):
                 send_one(s, contact, tpl)
                 self.store.data.setdefault("onboarding", {})["test_sent"] = True
                 self._log(s, contact["email"], tpl["subject"], "sent", "")
-                self._flush_save()
+                self._flush_save(force=True)
                 self.after(0, lambda: messagebox.showinfo(
                     APP_NAME, f"Test email sent to {to}."))
             except Exception as e:
@@ -1420,8 +1482,19 @@ class App(tk.Tk if tk is not None else object):
         caps = [self.store.remaining(s) for s in self.store.data["servers"]]
         cap = sum(int(r or 0) for r in caps if r is not None)
         uncapped = any(r is None for r in caps)
-        blocked = any(r == 0 for r in caps) and cap == 0 and not uncapped
-        eta_min = need * max(0.0, delay) / 60.0
+        blocked = cap == 0 and not uncapped and bool(caps)
+        full_cap = sum(int(s.get("daily_limit") or 0)
+                       for s in self.store.data["servers"]
+                       if s.get("daily_limit"))
+        pm_total = sum(int(s["per_minute"]) for s in self.store.data["servers"]
+                       if s.get("per_minute")) or None
+        try:
+            _bs = int(self.camp_batch_size.get() or 0)
+            _bp = float(self.camp_batch_pause.get() or 0)
+        except Exception:
+            _bs, _bp = 0, 0.0
+        days, eta_min = capacity_plan(need, cap, full_cap, delay,
+                                      pm_total, _bs, _bp)
         _sample = sendable[0] if sendable else dict(email="sample@example.com", name="Sample")
         _unk = sorted(set(find_unknown_placeholders(tpl.get("subject", ""), _sample)) |
                       set(find_unknown_placeholders(tpl.get("body", ""), _sample)))
@@ -1441,11 +1514,12 @@ class App(tk.Tk if tk is not None else object):
             msg += "\n\nBLOCKED: all capped servers are at 0 today."
         elif cap >= need:
             msg += (f"\n\nThis campaign FITS within today's capacity. "
-                    f"Estimated time at {delay}s delay: ~{eta_min:.0f} min.")
+                    f"Estimated sending time: ~{eta_min:.0f} min "
+                    f"(delay, rate caps and batch pauses included).")
         else:
-            days = max(1, -(-need // max(cap, 1)))
             msg += (f"\n\nThis campaign does NOT fit today on capped "
-                    f"servers. About {days} day(s) at today's capacity, "
+                    f"servers. About {days} day(s) in total at the full "
+                    f"daily capacity of {full_cap}/day, "
                     f"or add more SMTP servers.")
             if uncapped:
                 msg += " (Uncapped server(s) may cover the rest — unknown.)"
@@ -1476,11 +1550,15 @@ class App(tk.Tk if tk is not None else object):
             self.camp_reply.delete(0, "end"); self.camp_reply.insert(0, c.get("reply_to", ""))
 
     # ---------------- Send engine (real SMTP, limits enforced) -----
-    def _flush_save(self):
-        # Group 2: write the batched log/progress to disk, if dirty.
-        if getattr(self, "_pending_saves", 0):
+    def _flush_save(self, force=False):
+        # T4: flush when forced, every 20 rows, or ~5s since the last
+        # flush — a crash/close loses at most a few seconds of sends.
+        pending = getattr(self, "_pending_saves", 0)
+        if pending and (force or pending >= 20
+                        or time.time() - getattr(self, "_last_flush", 0) >= 5):
             self.store.save()
             self._pending_saves = 0
+            self._last_flush = time.time()
 
     def _sleep_interruptible(self, seconds):
         # Sleep in small chunks so Stop / Pause take effect quickly.
@@ -1502,26 +1580,36 @@ class App(tk.Tk if tk is not None else object):
             server=server.get("name", "") if server else "",
             email=email, subject=subject, status=status, error=error))
         self._pending_saves = getattr(self, "_pending_saves", 0) + 1
-        if self._pending_saves >= 20:
-            self._flush_save()
+        self._flush_save()
 
     def _say(self, text):
         self.send_log.insert("end", text + "\n"); self.send_log.see("end")
 
     # -- campaign resume (Group 1) --------------------------------
-    def _progress(self, name):
-        return self.store.data.setdefault("campaign_progress", {}).get(name or "")
-    def _mark_progress_sent(self, name, email):
-        if not name:
+    def _progress(self, key):
+        return self.store.data.setdefault("campaign_progress", {}).get(key or "")
+    def _mark_progress_sent(self, key, email):
+        if not key:
             return
         prog = self.store.data.setdefault("campaign_progress", {}).setdefault(
-            name, dict(sent_emails=[], list="", template=""))
+            key, dict(sent_emails=[], failed_emails=[], list="", template=""))
         sent = prog.setdefault("sent_emails", [])
-        if email.lower() not in [e.lower() for e in sent]:
+        if email.lower() not in {e.lower() for e in sent}:
             sent.append(email)
-    def _clear_progress(self, name):
-        if name:
-            self.store.data.setdefault("campaign_progress", {}).pop(name, None)
+        failed = prog.setdefault("failed_emails", [])
+        prog["failed_emails"] = [e for e in failed
+                                 if e.lower() != email.lower()]
+    def _mark_progress_failed(self, key, email):
+        if not key:
+            return
+        prog = self.store.data.setdefault("campaign_progress", {}).setdefault(
+            key, dict(sent_emails=[], failed_emails=[], list="", template=""))
+        failed = prog.setdefault("failed_emails", [])
+        if email.lower() not in {e.lower() for e in failed}:
+            failed.append(email)
+    def _clear_progress(self, key):
+        if key:
+            self.store.data.setdefault("campaign_progress", {}).pop(key, None)
 
     def _start_send(self):
         if self.send_state["running"]:
@@ -1537,26 +1625,45 @@ class App(tk.Tk if tk is not None else object):
         # Resume: if this campaign name already sent to some contacts,
         # offer to continue from there instead of re-sending from the top.
         camp_name = self.camp_name.get().strip()
+        if not camp_name:
+            # T5: unnamed campaigns still get resume, under an
+            # automatic name derived from list + template.
+            camp_name = f"{lst['name']} -> {tpl['name']}"
+            self.camp_name.insert(0, camp_name)
+        key = progress_key(camp_name, lst["name"], tpl["name"])
         resume_emails = set()
-        prog = self._progress(camp_name) if camp_name else None
+        prog = self._progress(key)
+        if prog is None:
+            # Legacy (pre-v1.4) progress was keyed by name only; adopt
+            # it only when its list/template match (or are blank).
+            legacy = self._progress(camp_name)
+            if legacy and legacy.get("list", "") in ("", lst["name"]) \
+                    and legacy.get("template", "") in ("", tpl["name"]):
+                prog = legacy
+                self.store.data["campaign_progress"][key] = prog
+                self.store.data["campaign_progress"].pop(camp_name, None)
         already = prog.get("sent_emails", []) if prog else []
-        if already:
+        failed_before = prog.get("failed_emails", []) if prog else []
+        if already or failed_before:
             if messagebox.askyesno(
                     APP_NAME,
-                    f"This campaign already sent to {len(already)} "
-                    f"contact(s).\n\nResume from where it stopped?\n"
-                    f"Yes = resume (skip those {len(already)}), "
+                    f"This campaign (same name, list and template) "
+                    f"already sent to {len(already)} contact(s)"
+                    + (f", with {len(failed_before)} failure(s) that "
+                       f"will be retried" if failed_before else "")
+                    + f".\n\nResume from where it stopped?\n"
+                    f"Yes = resume (skip the {len(already)} already sent), "
                     f"No = start over and send to everyone again."):
                 resume_emails = {e.lower() for e in already}
             else:
-                self._clear_progress(camp_name)
+                self._clear_progress(key)
                 self.store.save()
-        if camp_name:
-            # Keep a progress record even if the campaign was never saved.
-            p = self.store.data.setdefault("campaign_progress", {}).setdefault(
-                camp_name, dict(sent_emails=[], list="", template=""))
-            p["list"] = lst["name"]; p["template"] = tpl["name"]
-            self.store.save()
+        p = self.store.data.setdefault("campaign_progress", {}).setdefault(
+            key, dict(sent_emails=[], failed_emails=[], list="", template=""))
+        p["name"] = camp_name
+        p["list"] = lst["name"]; p["template"] = tpl["name"]
+        p.setdefault("failed_emails", [])
+        self.store.save()
         # Group 4: read the visible batch-pause fields here, on the
         # main thread — the worker thread must not read Tk widgets.
         try:
@@ -1571,7 +1678,7 @@ class App(tk.Tk if tk is not None else object):
         _reply_to = self.camp_reply.get().strip() if hasattr(self, "camp_reply") else ""
         self.send_thread = threading.Thread(
             target=self._send_worker,
-            args=(lst, tpl, delay, servers, camp_name, resume_emails,
+            args=(lst, tpl, delay, servers, key, resume_emails,
                   max(0, batch_size), max(0.0, batch_pause), _reply_to),
             daemon=True)
         self.send_thread.start()
@@ -1597,6 +1704,7 @@ class App(tk.Tk if tk is not None else object):
         total = len(contacts); done = sent = failed = skipped = resumed = 0
         resume_emails = resume_emails or set()
         sendable, n_black, n_invalid = self._sendable_contacts(lst)
+        capped_out = False
         idx = 0  # rotation pointer
         last_send_per_server = {}
         conns = {}
@@ -1643,6 +1751,7 @@ class App(tk.Tk if tk is not None else object):
                         "ALL servers have reached their official daily limit. "
                         "Campaign auto-paused - add another server or wait "
                         "until tomorrow."))
+                    capped_out = True
                     self._log(None, email, "", "paused-all-capped",
                               "All SMTP servers at their official daily limit")
                     break
@@ -1677,6 +1786,7 @@ class App(tk.Tk if tk is not None else object):
                         sent_since_batch = 0
                 else:
                     failed += 1
+                    self._mark_progress_failed(camp_name, email)
                     self._log(server, email, tpl.get("subject", ""), "failed", err)
                     retry_note = f" (after {attempts} attempts)" if attempts > 1 else ""
                     self.after(0, lambda e=email, err=err, rn=retry_note: self._say(f"FAILED -> {e}{rn}: {err}"))
@@ -1691,21 +1801,31 @@ class App(tk.Tk if tk is not None else object):
                         maximum=total, value=d))
                 if delay:
                     self._sleep_interruptible(delay)
+        except Exception as e:  # T21: never wedge in "running"
+            self.after(0, lambda e=e: self._say(
+                f"Campaign stopped by an internal error: {e} "
+                f"Progress is saved; start again to resume."))
         finally:
             for conn in list(conns.values()):
                 _close_conn(conn)
             conns.clear()
-            self._flush_save()
-        self.send_state["running"] = False
-        completed = not self.send_state["stop"] and done >= total
-        if completed:
-            # Whole list walked: no resume needed next time.
-            self._clear_progress(camp_name)
-            self._flush_save()
-        self.after(0, lambda: (
-            self._say(f"Finished. Sent: {sent}  Failed: {failed}  "
-                      f"Skipped: {skipped}  Resumed (already sent): {resumed}"),
-            self.refresh_all()))
+            # T6: progress is cleared only when every sendable contact
+            # succeeded (or was skipped/resumed). Failures or a cap-out
+            # keep progress, so resume retries exactly what's left.
+            completed = (not self.send_state["stop"] and not capped_out
+                         and done >= total and failed == 0)
+            if completed:
+                self._clear_progress(camp_name)
+            self._pending_saves = getattr(self, "_pending_saves", 0) + 1
+            self._flush_save(force=True)
+            self.send_state["running"] = False
+            self.send_state["paused"] = False
+            self.after(0, lambda: (
+                self._say(f"Finished. Sent: {sent}  Failed: {failed}  "
+                          f"Skipped: {skipped}  Resumed (already sent): {resumed}"
+                          + ("" if completed else
+                             "  Progress kept — start again to resume/retry.")),
+                self.refresh_all()))
 
     # ---------------- Send Limits tab ------------------------------
     def _limits_tab(self):

@@ -127,3 +127,83 @@ class TestPureHelpers(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestErrorClassification(unittest.TestCase):
+    def test_disconnect_is_transient(self):  # T9
+        err = smtplib.SMTPServerDisconnected("Connection unexpectedly closed")
+        self.assertTrue(mf._is_transient_error(err))
+        self.assertTrue(mf._is_disconnect_error(err))
+
+    def test_5xx_permanent_4xx_transient(self):  # T10
+        self.assertFalse(mf._is_transient_error(
+            smtplib.SMTPResponseException(550, b"no such user")))
+        self.assertTrue(mf._is_transient_error(
+            smtplib.SMTPResponseException(451, b"try later")))
+
+    def test_code_not_scraped_from_text(self):  # T10
+        # A 550-looking fragment in unrelated text must not classify.
+        err = ValueError("host mail550.example.com unreachable")
+        self.assertIsNone(mf._smtp_code(err))
+        self.assertNotIn("Mailbox not found", mf._friendly_error(err))
+
+    def test_auth_error_friendly(self):
+        err = smtplib.SMTPAuthenticationError(535, b"bad credentials")
+        self.assertIn("App Password", mf._friendly_error(err))
+        self.assertFalse(mf._is_transient_error(err))
+
+    def test_retry_reconnects_after_disconnect(self):  # T9
+        calls = {"n": 0}
+
+        class FakeConn:
+            def send_message(self, msg):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise smtplib.SMTPServerDisconnected("closed")
+            def quit(self):
+                pass
+            def close(self):
+                pass
+
+        orig = mf.smtp_connect
+        import types as _types
+        orig_time = mf.time
+        _clock = [1000.0]
+        mf.time = _types.SimpleNamespace(
+            time=lambda: _clock[0],
+            sleep=lambda s: _clock.__setitem__(0, _clock[0] + s + 10))
+        mf.smtp_connect = lambda server: FakeConn()
+        try:
+            ok, err, attempts = mf.send_with_retry(
+                dict(id="s1", host="h", username="me@example.com",
+                     from_email="me@example.com"),
+                dict(email="you@example.com", name="You"),
+                dict(subject="Hi", body="Body", format="Plain text"), {})
+        finally:
+            mf.smtp_connect = orig
+            mf.time = orig_time
+        self.assertTrue(ok)
+        self.assertEqual(attempts, 2)
+
+
+class TestCapacityPlan(unittest.TestCase):
+    def test_days_uses_full_cap_not_remaining(self):  # T15
+        days, _eta = mf.capacity_plan(600, remaining_today=10,
+                                      full_daily_cap=500, delay=0)
+        self.assertEqual(days, 3)  # 10 today + 500 + 90, not "60 days"
+
+    def test_fits_today(self):
+        days, eta = mf.capacity_plan(100, 500, 500, delay=5)
+        self.assertEqual(days, 1)
+        self.assertAlmostEqual(eta, 100 * 5 / 60.0)
+
+    def test_rate_cap_and_batch_pause_in_eta(self):
+        _days, eta = mf.capacity_plan(120, 1000, 1000, delay=0,
+                                      per_minute_total=30,
+                                      batch_size=50, batch_pause=60)
+        # 120 msgs at 30/min = 4 min, + 2 batch pauses of 1 min
+        self.assertAlmostEqual(eta, 6.0)
+
+    def test_progress_key_distinguishes_list(self):  # T5
+        self.assertNotEqual(mf.progress_key("C", "List A", "T"),
+                            mf.progress_key("C", "List B", "T"))
