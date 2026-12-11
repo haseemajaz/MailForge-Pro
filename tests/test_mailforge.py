@@ -566,7 +566,9 @@ class TestSchemaV3AndAnalytics(TempStoreCase):
         dest = mf.copy_attachment(
             src, dest_dir=os.path.join(self.tmp.name, "attachments"))
         self.assertTrue(os.path.exists(dest))
-        self.assertIn("-", os.path.basename(dest))
+        self.assertEqual(os.path.basename(dest), "notes.txt")
+        self.assertEqual(len(os.path.basename(
+            os.path.dirname(dest))), 64)  # full sha256 folder
         srv = dict(username="me@example.com",
                    from_email="me@example.com")
         msg = mf.build_message(
@@ -612,9 +614,12 @@ class TestRetentionAndData(TempStoreCase):
             with open(os.path.join(
                     bdir, f"mailforge-backup-2026-01-{i+1:02d}.json"),
                     "w") as f:
-                f.write("{}")
+                json.dump({"schema_version": 3, "servers": [],
+                           "lists": []}, f)
         mf.rotate_backups(src, keep=7, backup_dir=bdir)
-        self.assertEqual(len(os.listdir(bdir)), 7)
+        kept = [f for f in os.listdir(bdir)
+                if f.startswith("mailforge-backup-")]
+        self.assertEqual(len(kept), 7)
 
     def test_merge_and_segment(self):
         a = [dict(email="a@example.com", tags="vip"),
@@ -868,6 +873,155 @@ class TestBundleA(TempStoreCase):
             app.store.data["campaign_progress"]["k"]["sent_emails"],
             ["x@example.com"])  # M1: progress untouched
         self.assertIn("Delay", app._schedule_notice)  # surfaced, no modal
+
+
+
+class TestBundleB(TempStoreCase):
+    def test_m2_analytics_by_id_crosstab_date_seed_exclusion(self):
+        log = [
+            dict(time="2026-12-01T10:00:00", status="sent",
+                 campaign="Old name", campaign_id="c1", variant="A",
+                 template="T", server="S"),
+            dict(time="2026-12-02T10:00:00", status="failed",
+                 campaign="New name", campaign_id="c1", variant="B",
+                 template="T", server="S"),
+            dict(time="2026-12-02T11:00:00", status="sent",
+                 campaign="(seed test)", campaign_id="seed-test",
+                 variant="", template="T", server="S"),
+            dict(time="2026-11-01T10:00:00", status="sent",
+                 campaign="Old name", campaign_id="c1", variant="A",
+                 template="T", server="S")]
+        stats = mf.log_analytics(log, campaign_names={"c1": "New name"})
+        self.assertEqual(list(stats["by_campaign"]), ["c1"])
+        self.assertEqual(stats["by_campaign"]["c1"]["label"], "New name")
+        self.assertEqual(stats["by_campaign"]["c1"]["sent"], 2)
+        self.assertEqual(stats["total"]["sent"], 2)  # seed excluded
+        self.assertEqual(
+            stats["by_campaign_variant"]["c1|B"]["failed"], 1)
+        ranged = mf.log_analytics(log, date_from="2026-12-01",
+                                  date_to="2026-12-31")
+        self.assertEqual(ranged["total"]["sent"], 1)
+        with_seed = mf.log_analytics(log, include_seed_test=True)
+        self.assertEqual(with_seed["total"]["sent"], 3)
+
+    def test_m12_migration_remaps_references_by_id(self):
+        data, err = mf.validate_data({
+            "lists": [{"id": "l1", "name": "News", "contacts": []},
+                      {"id": "l2", "name": "news", "contacts": []}],
+            "templates": [{"id": "t1", "name": "Tpl", "subject": "s",
+                           "body": "b"},
+                          {"id": "t2", "name": "tpl", "subject": "s",
+                           "body": "b"}],
+            "campaigns": [{"id": "c1", "name": "C", "list": "news",
+                           "template": "tpl", "list_id": "l2",
+                           "template_id": "t2"}],
+            "campaign_progress": {"c|news|tpl": dict(
+                sent_emails=["x@example.com"], failed_emails=[],
+                name="C", list="news", template="tpl",
+                campaign_id="c1", list_id="l2", template_id="t2")}})
+        self.assertEqual(err, "")
+        self.assertEqual(data["lists"][1]["name"], "news (2)")
+        self.assertEqual(data["campaigns"][0]["list"], "news (2)")
+        self.assertEqual(data["campaigns"][0]["template"], "tpl (2)")
+        keys = list(data["campaign_progress"])
+        self.assertEqual(keys, [mf.progress_key("C", "news (2)",
+                                               "tpl (2)")])
+
+    def test_m10_archive_corrupt_dedupe_and_atomic_backup(self):
+        adir = os.path.join(self.tmp.name, "backups")
+        os.makedirs(adir)
+        import datetime as _dt
+        today = _dt.date(2026, 12, 12)
+        archive = os.path.join(adir, "log-archive-2026-12-12.json")
+        with open(archive, "w") as f:
+            f.write("{corrupt")
+        row = dict(time="2026-01-01T10:00:00", email="a@example.com",
+                   server="S", status="sent", subject="Hi")
+        mf.archive_pruned_log([row], adir, today=today)
+        # Corrupt archive moved aside, not overwritten blindly.
+        self.assertTrue(any(".corrupt-" in f
+                            for f in os.listdir(adir)))
+        mf.archive_pruned_log([row], adir, today=today)  # crash replay
+        with open(archive) as f:
+            self.assertEqual(len(json.load(f)), 1)  # no duplicate
+        # Rotation never deletes a user's lookalike file.
+        src = os.path.join(self.tmp.name, "mailforge_data.json")
+        with open(src, "w") as f:
+            json.dump({"schema_version": 3, "servers": [],
+                       "lists": []}, f)
+        user_file = os.path.join(adir, "mailforge-backup-2020-01-01.json")
+        with open(user_file, "w") as f:
+            f.write('{"my": "own file"}')
+        for i in range(9):
+            with open(os.path.join(
+                    adir, f"mailforge-backup-2026-02-{i+1:02d}.json"),
+                    "w") as f:
+                json.dump({"schema_version": 3, "servers": [],
+                           "lists": []}, f)
+        mf.rotate_backups(src, keep=7, backup_dir=adir)
+        self.assertTrue(os.path.exists(user_file))
+        if os.name != "nt":
+            dest = mf.atomic_copy(src, os.path.join(
+                self.tmp.name, "copy.json"))
+            self.assertEqual(os.stat(dest).st_mode & 0o777, 0o600)
+
+    def test_m9_attachments_prepare_parse_orphans_workspace(self):
+        src = os.path.join(self.tmp.name, "semi;colon.txt")
+        with open(src, "w") as f:
+            f.write("data")
+        dest_dir = os.path.join(self.tmp.name, "attachments")
+        stored = mf.prepare_attachments([src, src], dest_dir=dest_dir)
+        self.assertEqual(len(stored), 1)  # deduped by content
+        self.assertEqual(os.path.basename(stored[0]), "semi_colon.txt")
+        field = mf.format_attachment_field(["/tmp/a;b.txt", "/tmp/c.txt"])
+        self.assertEqual(mf.parse_attachment_field(field),
+                         ["/tmp/a;b.txt", "/tmp/c.txt"])
+        data = mf.empty_data()
+        data["campaigns"] = [dict(name="C", attachments=stored)]
+        orphan_src = os.path.join(self.tmp.name, "orphan.txt")
+        with open(orphan_src, "w") as f:
+            f.write("orphan")
+        orphan = mf.copy_attachment(orphan_src, dest_dir=dest_dir)
+        orphans = mf.find_orphan_attachments(data, dest_dir)
+        self.assertEqual(orphans, [orphan])
+        self.assertEqual(
+            mf.delete_orphan_attachments(orphans, dest_dir), 1)
+        self.assertFalse(os.path.exists(orphan))
+        # Workspace zip round-trip incl. attachments.
+        zip_path = os.path.join(self.tmp.name, "ws.zip")
+        self.assertEqual(mf.export_workspace(data, zip_path,
+                                             attachments_dir=dest_dir), 1)
+        dest_base = os.path.join(self.tmp.name, "restored")
+        loaded, count = mf.import_workspace(zip_path, dest_base=dest_base)
+        self.assertEqual(count, 1)
+        self.assertEqual(loaded["campaigns"][0]["name"], "C")
+        rel = os.path.relpath(stored[0], self.tmp.name)
+        self.assertTrue(os.path.exists(os.path.join(dest_base, rel)))
+        # Traversal refused.
+        import zipfile as _zf
+        bad = os.path.join(self.tmp.name, "bad.zip")
+        with _zf.ZipFile(bad, "w") as zf:
+            zf.writestr("mailforge_data.json", "{}")
+            zf.writestr("../evil.txt", "x")
+        with self.assertRaises(ValueError):
+            mf.import_workspace(bad, dest_base=dest_base)
+
+    def test_m11_template_import_caps_and_types(self):
+        ok = mf.parse_template_import(json.dumps(
+            [{"name": "T", "subject": "Hi", "body": "B",
+              "format": "HTML", "reply_to": "r@example.com"}]),
+            filename="t.json")
+        self.assertEqual(ok[0]["format"], "HTML")
+        for bad in (json.dumps([{"name": "T", "body": 123}]),
+                    json.dumps([{"name": "T", "format": "PDF"}]),
+                    json.dumps([{"name": "T"}] * 101),
+                    json.dumps([{"name": "T", "body": "x" * 500001}]),
+                    json.dumps(["not-a-dict"])):
+            with self.assertRaises(ValueError):
+                mf.parse_template_import(bad, filename="t.json")
+        with self.assertRaises(ValueError):
+            mf.parse_template_import("x" * (2 * 1024 * 1024 + 1),
+                                     filename="t.txt")
 
 
 if __name__ == "__main__":

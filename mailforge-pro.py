@@ -72,8 +72,10 @@ import random
 import re
 import smtplib
 import ssl
+import shutil
 import threading
 import time
+import zipfile
 import uuid
 from datetime import date, datetime
 from email.message import EmailMessage
@@ -460,6 +462,12 @@ def validate_data(loaded):
                 return None, (f"'campaign_progress.{key}.{field}' "
                               "must be a list of email addresses")
             prog[field] = emails
+        for field in ("name", "list", "template", "campaign_id",
+                      "list_id", "template_id"):
+            if prog.get(field) is not None and not isinstance(
+                    prog[field], str):
+                return None, (f"'campaign_progress.{key}.{field}' "
+                              "must be text")
     base["campaign_progress"] = progress
     for key in ("settings", "onboarding"):
         value = loaded.get(key) or {}
@@ -624,6 +632,45 @@ def validate_data(loaded):
             if name:
                 item["name"] = unique_name(name, seen_names)
                 seen_names.append(item["name"])
+    # v1.6 M12: identity references follow uniquified names. A
+    # campaign/progress entry carrying list_id/template_id/
+    # campaign_id is re-pointed at that object's (possibly
+    # renamed) name; progress keys are rebuilt. Name-only legacy
+    # references keep pointing at the first item of that name,
+    # which is the only honest reading of ambiguous old data.
+    _by_id = {key: {x["id"]: x for x in base[key]}
+              for key in ("lists", "templates", "campaigns")}
+    for camp in base["campaigns"]:
+        lst = _by_id["lists"].get(camp.get("list_id", ""))
+        if lst:
+            camp["list"] = lst["name"]
+        tpl = _by_id["templates"].get(camp.get("template_id", ""))
+        if tpl:
+            camp["template"] = tpl["name"]
+    _new_progress = {}
+    for _key, prog in base["campaign_progress"].items():
+        camp = _by_id["campaigns"].get(prog.get("campaign_id", ""))
+        if camp:
+            prog["name"] = camp["name"]
+        lst = _by_id["lists"].get(prog.get("list_id", ""))
+        if lst:
+            prog["list"] = lst["name"]
+        tpl = _by_id["templates"].get(prog.get("template_id", ""))
+        if tpl:
+            prog["template"] = tpl["name"]
+        if prog.get("name") and prog.get("list") and prog.get("template"):
+            _key = progress_key(prog["name"], prog["list"],
+                                prog["template"])
+        if _key in _new_progress:  # merge, never lose resume state
+            _old = _new_progress[_key]
+            for _f in ("sent_emails", "failed_emails"):
+                _seen = {e.lower() for e in _old.get(_f, [])}
+                _old[_f] = list(_old.get(_f, [])) + [
+                    e for e in prog.get(_f, [])
+                    if e.lower() not in _seen]
+        else:
+            _new_progress[_key] = prog
+    base["campaign_progress"] = _new_progress
     suppression = loaded.get("suppression") or {}
     if not isinstance(suppression, dict) or not all(
             isinstance(v, dict) for v in suppression.values()):
@@ -1168,9 +1215,14 @@ def preflight_checks(lst, tpl, servers, sendable, n_suppressed=0,
     else:
         checks.append(("ok", "Footer/postal block will be appended."))
     total_attach = 0
-    for path in attachments or []:
+    for path in dict.fromkeys(attachments or []):
         try:
-            total_attach += os.path.getsize(path)
+            size = os.path.getsize(path)
+            total_attach += size
+            if size > 20 * 1024 * 1024:
+                checks.append(("error",
+                               f"Attachment over 20 MB — refused: "
+                               f"{os.path.basename(path)}"))
         except OSError:
             checks.append(("error", f"Attachment missing: {path}"))
     if total_attach > 20 * 1024 * 1024:
@@ -1192,50 +1244,285 @@ def preflight_checks(lst, tpl, servers, sendable, n_suppressed=0,
                          "are used (by design)."))
     return checks
 
-def log_analytics(log):
-    """Local analytics from the send log (v1.5 C): counts by
-    campaign/template/variant/server/status. No tracking — this
-    only summarises what the app itself sent or failed to send.
-    A/B winner judging is manual: compare variant sent/failed."""
+def log_analytics(log, date_from="", date_to="",
+                  include_seed_test=False, campaign_names=None):
+    """Local analytics from the send log (v1.5 C, v1.6 M2):
+    campaigns grouped by stable campaign_id with the current name
+    as label (renames no longer split history), campaign x variant
+    cross-tab, optional inclusive date range, seed/test rows
+    excluded by default. No tracking — only what the app sent."""
     def bucket():
         return dict(sent=0, failed=0, skipped=0, other=0)
     result = dict(total=bucket(), by_campaign={}, by_template={},
-                  by_variant={}, by_server={})
+                  by_variant={}, by_server={},
+                  by_campaign_variant={})
+    campaign_names = campaign_names or {}
     for row in log or []:
+        day = str(row.get("time", ""))[:10]
+        if date_from and day < date_from:
+            continue
+        if date_to and day > date_to:
+            continue
+        if not include_seed_test and (
+                row.get("campaign_id") in ("seed-test", "test-email")
+                or row.get("campaign") in ("(seed test)",
+                                           "(test email)")):
+            continue
         status = str(row.get("status", ""))
         kind = ("sent" if status == "sent" else
                 "failed" if status == "failed" else
                 "skipped" if status.startswith("skipped") else "other")
         result["total"][kind] += 1
-        for field, group in (("campaign", "by_campaign"),
-                             ("template", "by_template"),
-                             ("variant", "by_variant"),
-                             ("server", "by_server")):
-            key = str(row.get(field, "") or "(none)")
-            result[group].setdefault(key, bucket())[kind] += 1
+        camp_key = str(row.get("campaign_id") or
+                       row.get("campaign") or "(none)")
+        camp_label = campaign_names.get(
+            camp_key, str(row.get("campaign") or camp_key))
+        for key, group, label in (
+                (camp_key, "by_campaign", camp_label),
+                (str(row.get("template") or "(none)"), "by_template",
+                 str(row.get("template") or "(none)")),
+                (str(row.get("variant") or "(none)"), "by_variant",
+                 str(row.get("variant") or "(none)")),
+                (str(row.get("server") or "(none)"), "by_server",
+                 str(row.get("server") or "(none)"))):
+            entry = result[group].setdefault(key, bucket())
+            entry["label"] = label
+            entry[kind] += 1
+        variant = str(row.get("variant") or "(none)")
+        cross = result["by_campaign_variant"].setdefault(
+            f"{camp_key}|{variant}", bucket())
+        cross["label"] = camp_label
+        cross["variant"] = variant
+        cross[kind] += 1
     return result
 
+def _clean_attachment_name(name):
+    """Recipient-visible filename: no hash prefix leaks (v1.6 M9).
+    Legacy stored names '<12-hex>-file.pdf' are cleaned too."""
+    base = os.path.basename(str(name or ""))
+    base = re.sub(r"^[0-9a-f]{12}-", "", base)
+    base = re.sub(r"[^A-Za-z0-9._-]", "_", base)
+    return base or "attachment"
+
 def copy_attachment(path, dest_dir=None):
-    """Copy an attachment into attachments/ under a hash name so
-    the campaign keeps working if the original moves (v1.5 C).
-    Returns the stored path. Refuses >20 MB single files."""
+    """Copy an attachment into attachments/<full-sha256>/<clean
+    name> so the campaign keeps working if the original moves
+    (v1.6 M9: full hash, no 48-bit collisions, recipients see the
+    clean filename). Returns the stored path. Refuses >20 MB."""
     size = os.path.getsize(path)
     if size > 20 * 1024 * 1024:
         raise ValueError(
             f"Attachment {os.path.basename(path)} is over 20 MB "
             "and was refused.")
     dest_dir = dest_dir or os.path.join(BASE_DIR, "attachments")
-    os.makedirs(dest_dir, exist_ok=True)
     digest = hashlib.sha256()
     with open(path, "rb") as fh:
         for chunk in iter(lambda: fh.read(65536), b""):
             digest.update(chunk)
-    safe = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(path))
-    dest = os.path.join(dest_dir, f"{digest.hexdigest()[:12]}-{safe}")
+    folder = os.path.join(dest_dir, digest.hexdigest())
+    os.makedirs(folder, exist_ok=True)
+    dest = os.path.join(folder, _clean_attachment_name(path))
     if os.path.abspath(path) != os.path.abspath(dest):
-        import shutil
-        shutil.copyfile(path, dest)
+        if not (os.path.exists(dest)
+                and os.path.getsize(dest) == size):
+            tmp = dest + f".{os.getpid()}.tmp"
+            shutil.copyfile(path, tmp)
+            os.replace(tmp, dest)
     return dest
+
+def prepare_attachments(paths, dest_dir=None):
+    """Every attachment — picked or manually typed — goes through
+    the same copy + 20 MB refusal, de-duplicated by content
+    (v1.6 M9). Returns stored paths."""
+    stored, seen = [], set()
+    for path in paths or []:
+        if not path:
+            continue
+        dest = copy_attachment(path, dest_dir=dest_dir)
+        if dest not in seen:
+            seen.add(dest); stored.append(dest)
+    return stored
+
+def parse_attachment_field(text):
+    """Attachment field: ';'-separated, backslash-semicolon escapes a literal
+    semicolon in a path; newlines also separate (v1.6 M9)."""
+    parts, current, i = [], "", 0
+    text = str(text or "")
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\" and i + 1 < len(text) and text[i + 1] == ";":
+            current += ";"; i += 2; continue
+        if ch in ";\n":
+            if current.strip():
+                parts.append(current.strip())
+            current = ""; i += 1; continue
+        current += ch; i += 1
+    if current.strip():
+        parts.append(current.strip())
+    return parts
+
+def format_attachment_field(paths):
+    return ";".join(str(p).replace(";", "\\;") for p in paths or [])
+
+def find_orphan_attachments(data, attachments_dir=None):
+    """Files under attachments/ no saved campaign references
+    (v1.6 M9 orphan report)."""
+    attachments_dir = attachments_dir or os.path.join(
+        BASE_DIR, "attachments")
+    referenced = set()
+    for camp in (data or {}).get("campaigns", []):
+        for path in camp.get("attachments", []) or []:
+            referenced.add(os.path.abspath(
+                path if os.path.isabs(path)
+                else os.path.join(BASE_DIR, path)))
+    orphans = []
+    if os.path.isdir(attachments_dir):
+        for root, _dirs, files in os.walk(attachments_dir):
+            for name in files:
+                full = os.path.join(root, name)
+                if os.path.abspath(full) not in referenced:
+                    orphans.append(full)
+    return sorted(orphans)
+
+def delete_orphan_attachments(paths, attachments_dir=None):
+    """Delete orphan files, refusing anything outside
+    attachments/; prune now-empty hash folders. Returns count."""
+    attachments_dir = os.path.abspath(attachments_dir or os.path.join(
+        BASE_DIR, "attachments"))
+    deleted = 0
+    for path in paths or []:
+        full = os.path.abspath(path)
+        if os.path.commonpath([full, attachments_dir]) != attachments_dir:
+            continue
+        try:
+            os.remove(full); deleted += 1
+        except OSError:
+            continue
+        folder = os.path.dirname(full)
+        while folder != attachments_dir:
+            try:
+                os.rmdir(folder)
+            except OSError:
+                break
+            folder = os.path.dirname(folder)
+    return deleted
+
+def export_workspace(data, zip_path, attachments_dir=None):
+    """Full-workspace export (v1.6 M9): data JSON + attachments/
+    in one zip. Contains passwords — keep it private. Returns
+    the number of attachment files included."""
+    attachments_dir = attachments_dir or os.path.join(
+        BASE_DIR, "attachments")
+    count = 0
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("mailforge_data.json", json.dumps(
+            data, indent=1, ensure_ascii=False, allow_nan=False))
+        zf.writestr("workspace-manifest.json", json.dumps(dict(
+            app=APP_NAME, version=APP_VERSION,
+            exported=datetime.now().isoformat(timespec="seconds"))))
+        if os.path.isdir(attachments_dir):
+            for root, _dirs, files in os.walk(attachments_dir):
+                for name in files:
+                    full = os.path.join(root, name)
+                    arc = os.path.relpath(full, os.path.dirname(
+                        attachments_dir))
+                    zf.write(full, arc.replace(os.sep, "/"))
+                    count += 1
+    if os.name != "nt":
+        try:
+            os.chmod(zip_path, 0o600)
+        except OSError:
+            pass
+    return count
+
+def import_workspace(zip_path, dest_base=None):
+    """Import a workspace zip: validates the data, refuses path
+    traversal / oversized archives, extracts attachments/ under
+    dest_base. Returns (validated_data, attachment_count).
+    Nothing is extracted if validation fails."""
+    dest_base = dest_base or BASE_DIR
+    with zipfile.ZipFile(zip_path) as zf:
+        infos = zf.infolist()
+        if len(infos) > 10000:
+            raise ValueError("Workspace zip has too many files.")
+        total = sum(i.file_size for i in infos)
+        if total > 200 * 1024 * 1024:
+            raise ValueError("Workspace zip is over 200 MB uncompressed.")
+        names = [i.filename.replace("\\", "/") for i in infos]
+        for name in names:
+            if name.startswith("/") or ".." in name.split("/"):
+                raise ValueError(f"Unsafe path in workspace zip: {name}")
+            if name not in ("mailforge_data.json",
+                            "workspace-manifest.json") and \
+                    not name.startswith("attachments/"):
+                raise ValueError(
+                    f"Unexpected file in workspace zip: {name}")
+        if "mailforge_data.json" not in names:
+            raise ValueError("Workspace zip has no mailforge_data.json.")
+        loaded = json.loads(zf.read("mailforge_data.json").decode(
+            "utf-8"), parse_constant=_reject_constant)
+        data, err = validate_data(loaded)
+        if err:
+            raise ValueError(f"Invalid workspace data: {err}")
+        count = 0
+        for info, name in zip(infos, names):
+            if not name.startswith("attachments/") or name.endswith("/"):
+                continue
+            dest = os.path.join(dest_base, *name.split("/"))
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            tmp = dest + f".{os.getpid()}.tmp"
+            with open(tmp, "wb") as fh:
+                fh.write(zf.read(info.filename))
+            os.replace(tmp, dest)
+            count += 1
+    return data, count
+
+def parse_template_import(raw, filename=""):
+    """Template import with size/count/type caps (v1.6 M11):
+    whole import rejected on junk, never silently stringified.
+    Returns a list of template dicts (no ids/names uniquified)."""
+    text = raw if isinstance(raw, str) else raw.decode("utf-8")
+    if len(text.encode("utf-8")) > 2 * 1024 * 1024:
+        raise ValueError("Template file is over 2 MB — refused.")
+    if str(filename).lower().endswith(".json") or \
+            text.lstrip()[:1] in "[{":
+        data = json.loads(text)
+        items = data if isinstance(data, list) else [data]
+    else:
+        lines = text.splitlines()
+        items = [dict(name=os.path.splitext(
+            os.path.basename(filename or "Imported template"))[0],
+            subject=lines[0].strip() if lines else "",
+            body="\n".join(lines[1:]).strip(),
+            format="Plain text", reply_to="")]
+    if len(items) > 100:
+        raise ValueError(
+            f"Template file contains {len(items)} templates; "
+            "the limit per import is 100.")
+    out = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("Each template must be a JSON object.")
+        tpl = {}
+        for key in ("name", "subject", "body", "reply_to"):
+            value = item.get(key, "")
+            if not isinstance(value, str):
+                raise ValueError(f"Template '{key}' must be text.")
+            tpl[key] = value
+        if len(tpl["body"]) > 500000:
+            raise ValueError("A template body is over 500,000 chars.")
+        if len(tpl["subject"]) > 1000:
+            raise ValueError("A template subject is over 1,000 chars.")
+        fmt = item.get("format", "Plain text")
+        if fmt not in ("Plain text", "HTML"):
+            raise ValueError(f"Template format {fmt!r} is not recognised.")
+        tpl["format"] = fmt
+        if tpl["reply_to"].strip():
+            tpl["reply_to"] = validate_email_address(
+                tpl["reply_to"], "Reply-To")
+        tpl["name"] = tpl["name"].strip() or "Imported template"
+        out.append(tpl)
+    return out
 
 def prune_log(data, retention_days, today=None):
     """Remove log rows older than retention_days (0 = keep all).
@@ -1273,9 +1560,50 @@ def prune_old_counts(data, today=None):
         except (ValueError, IndexError):
             del monthly[period]
 
+def atomic_copy(src, dest):
+    """Copy via temp file + fsync + replace, 0600 on POSIX
+    (v1.6 M10): a crash never leaves a half-written backup, and
+    a password-bearing file is never world-readable."""
+    folder = os.path.dirname(os.path.abspath(dest))
+    os.makedirs(folder, exist_ok=True)
+    tmp = dest + f".{os.getpid()}.tmp"
+    with open(src, "rb") as fin, open(tmp, "wb") as fout:
+        shutil.copyfileobj(fin, fout)
+        fout.flush()
+        os.fsync(fout.fileno())
+    if os.name != "nt":
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+    os.replace(tmp, dest)
+    if os.name != "nt":
+        try:
+            os.chmod(dest, 0o600)
+        except OSError:
+            pass
+    return dest
+
+def _is_own_backup(path):
+    """Strict pattern + content check (v1.6 M10): rotation only
+    ever deletes files MailForge itself created — a user file
+    that merely matches the name pattern is left alone."""
+    if not re.match(r"^mailforge-backup-\d{4}-\d{2}-\d{2}\.json$",
+                    os.path.basename(path)):
+        return False
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return False
+    return isinstance(data, dict) and "schema_version" in data \
+        and isinstance(data.get("servers"), list) \
+        and isinstance(data.get("lists"), list)
+
 def rotate_backups(data_file=None, keep=7, backup_dir=None):
     """Copy the data file into backups/ once per day, keeping the
-    newest `keep` copies. Returns path or None."""
+    newest `keep` copies WE created (manifest + strict content
+    check, v1.6 M10). Atomic, 0600. Returns path or None."""
     data_file = data_file or DATA_FILE
     if not os.path.exists(data_file):
         return None
@@ -1284,19 +1612,81 @@ def rotate_backups(data_file=None, keep=7, backup_dir=None):
     os.makedirs(backup_dir, exist_ok=True)
     dest = os.path.join(
         backup_dir, f"mailforge-backup-{date.today().isoformat()}.json")
+    manifest_path = os.path.join(backup_dir, ".mailforge-backups.json")
+    try:
+        with open(manifest_path, encoding="utf-8") as fh:
+            manifest = [str(x) for x in json.load(fh)]
+    except Exception:
+        manifest = []
     if not os.path.exists(dest):
-        import shutil
-        shutil.copyfile(data_file, dest)
-    backups = sorted(
-        (os.path.join(backup_dir, f) for f in os.listdir(backup_dir)
-         if f.startswith("mailforge-backup-") and f.endswith(".json")),
-        reverse=True)
-    for old in backups[keep:]:
+        atomic_copy(data_file, dest)
+        if os.path.basename(dest) not in manifest:
+            manifest.append(os.path.basename(dest))
+    candidates = []
+    for name in os.listdir(backup_dir):
+        full = os.path.join(backup_dir, name)
+        if name in manifest or _is_own_backup(full):
+            candidates.append(full)
+    candidates.sort(reverse=True)
+    for old in candidates[keep:]:
         try:
             os.remove(old)
         except OSError:
             pass
+    manifest = [os.path.basename(c) for c in candidates[:keep]
+                if os.path.exists(c)]
+    try:
+        tmp = manifest_path + f".{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(manifest, fh)
+        os.replace(tmp, manifest_path)
+    except OSError:
+        pass
     return dest
+
+def archive_pruned_log(removed, archive_dir, today=None):
+    """Archive pruned log rows atomically (v1.6 M10): a corrupt
+    existing archive is moved aside, never overwritten blindly;
+    rows are de-duplicated so a crash between archive and save
+    cannot duplicate them next start. Raises on failure — the
+    caller must then NOT prune."""
+    os.makedirs(archive_dir, exist_ok=True)
+    archive = os.path.join(
+        archive_dir,
+        f"log-archive-{(today or date.today()).isoformat()}.json")
+    existing = []
+    if os.path.exists(archive):
+        try:
+            with open(archive, encoding="utf-8") as fh:
+                existing = json.load(fh)
+            if not isinstance(existing, list):
+                raise ValueError("archive is not a list")
+        except Exception:
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            os.replace(archive, archive + f".corrupt-{stamp}")
+            existing = []
+    def row_key(r):
+        return (str(r.get("time", "")), str(r.get("email", "")),
+                str(r.get("server", "")), str(r.get("status", "")),
+                str(r.get("subject", "")),
+                str(r.get("campaign_id", "")))
+    seen = {row_key(r) for r in existing if isinstance(r, dict)}
+    merged = list(existing)
+    for row in removed or []:
+        if row_key(row) not in seen:
+            seen.add(row_key(row)); merged.append(row)
+    tmp = archive + f".{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(merged, fh, indent=1, ensure_ascii=False)
+        fh.flush()
+        os.fsync(fh.fileno())
+    if os.name != "nt":
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+    os.replace(tmp, archive)
+    return archive
 
 def merge_contacts(existing, incoming):
     """Merge contact lists deduped by email; existing wins.
@@ -1631,11 +2021,25 @@ def build_message(server, contact, template, reply_to=None, footer="",
         ctype, _enc = mimetypes.guess_type(path)
         maintype, subtype = (ctype.split("/", 1) if ctype
                              else ("application", "octet-stream"))
-        with open(path, "rb") as fh:
-            msg.add_attachment(fh.read(), maintype=maintype,
-                               subtype=subtype,
-                               filename=os.path.basename(path))
+        msg.add_attachment(_attachment_bytes(path), maintype=maintype,
+                           subtype=subtype,
+                           filename=_clean_attachment_name(path))
     return msg
+
+_ATTACH_CACHE = {}
+
+def _attachment_bytes(path):
+    # Bytes cached by path+mtime+size: no re-read per recipient.
+    stat = os.stat(path)
+    key = (os.path.abspath(path), stat.st_mtime_ns, stat.st_size)
+    data = _ATTACH_CACHE.get(key)
+    if data is None:
+        with open(path, "rb") as fh:
+            data = fh.read()
+        if len(_ATTACH_CACHE) >= 20:
+            _ATTACH_CACHE.clear()
+        _ATTACH_CACHE[key] = data
+    return data
 
 def send_one(server, contact, template, reply_to=None, **message_kwargs):
     """Send one real email. Returns (True,'') or (False, error)."""
@@ -1699,34 +2103,44 @@ class App(tk.Tk if tk is not None else object):
         self.after(30000, self._schedule_check)
 
     def _startup_maintenance(self):
+        """Auto-backup + log retention (v1.6 M10): archive FIRST,
+        prune only after the archive is safely on disk; failures
+        are surfaced, never swallowed, and rows are never lost
+        or duplicated."""
         settings = self.store.data.get("settings", {})
         try:
             if settings.get("auto_backup", True):
                 rotate_backups()
-            removed = prune_log(
-                self.store.data,
-                int(settings.get("log_retention_days") or 0))
+        except Exception as e:
+            self.store.load_warning = f"Automatic backup failed: {e}"
+        try:
+            retention = int(settings.get("log_retention_days") or 0)
+        except (TypeError, ValueError):
+            retention = 0
+        if retention > 0:
+            probe = dict(self.store.data)
+            probe["log"] = list(self.store.data.get("log", []))
+            removed = prune_log(probe, retention)
             if removed:
-                # Archive before pruning — never silently delete.
-                archive_dir = os.path.join(BASE_DIR, "backups")
-                os.makedirs(archive_dir, exist_ok=True)
-                archive = os.path.join(
-                    archive_dir,
-                    f"log-archive-{date.today().isoformat()}.json")
-                existing = []
-                if os.path.exists(archive):
-                    try:
-                        with open(archive, encoding="utf-8") as fh:
-                            existing = json.load(fh)
-                    except Exception:
-                        existing = []
-                with open(archive, "w", encoding="utf-8") as fh:
-                    json.dump(existing + removed, fh, indent=1)
-                self.store.save()
+                try:
+                    archive_pruned_log(
+                        removed, os.path.join(BASE_DIR, "backups"))
+                except Exception as e:
+                    self.store.load_warning = (
+                        f"Log archive failed ({e}); old log rows "
+                        "were KEPT, not pruned.")
+                    removed = []
+                if removed:
+                    prune_log(self.store.data, retention)
+                    if not self.store.save():
+                        self.store.load_warning = (
+                            "Log was archived but the pruned data "
+                            "could not be saved; rows will be "
+                            "de-duplicated on next start.")
+        try:
             prune_old_counts(self.store.data)
         except Exception as e:
-            self.store.load_warning = (
-                f"Startup maintenance problem: {e}")
+            self.store.load_warning = f"Counter pruning failed: {e}"
 
     def _periodic_flush(self):
         # Time-based flush even between sends (v1.5 A): pending
@@ -2296,8 +2710,7 @@ class App(tk.Tk if tk is not None else object):
         if not path:
             return
         try:
-            import shutil
-            shutil.copyfile(DATA_FILE, path)
+            atomic_copy(DATA_FILE, path)
             messagebox.showinfo(APP_NAME, f"Backup saved:\n{path}")
         except Exception as e:
             messagebox.showerror(APP_NAME, f"Backup failed:\n{e}")
@@ -3230,8 +3643,22 @@ class App(tk.Tk if tk is not None else object):
         dlg.configure(background=self._palette["bg"])
         ttk.Label(dlg, text=f"To: {contact.get('email','')}  {note}",
                   padding=8).pack(anchor="w")
-        ttk.Label(dlg, text="Subject: " + personalise(t.get("subject", ""), contact),
+        ttk.Label(dlg, text="Subject A: " + personalise(t.get("subject", ""), contact),
                   padding=8, wraplength=640).pack(anchor="w")
+        _subject_b = (self.camp_subject_b.get().strip()
+                      if self.__dict__.get("camp_subject_b") is not None
+                      else "")
+        if _subject_b:
+            ttk.Label(dlg, text="Subject B: " + personalise(
+                _subject_b, contact), padding=8,
+                wraplength=640).pack(anchor="w")
+        _attach = (parse_attachment_field(self.camp_attachments.get())
+                   if self.__dict__.get("camp_attachments") is not None
+                   else [])
+        if _attach:
+            ttk.Label(dlg, text="Attachments: " + ", ".join(
+                _clean_attachment_name(a) for a in _attach),
+                padding=8, wraplength=640).pack(anchor="w")
         # v1.3: warn about unknown placeholders instead of deleting them.
         _unk = sorted(set(find_unknown_placeholders(t.get("subject", ""), contact)) |
                       set(find_unknown_placeholders(t.get("body", ""), contact)))
@@ -3251,7 +3678,25 @@ class App(tk.Tk if tk is not None else object):
         body_frame.rowconfigure(0, weight=1)
         body_frame.columnconfigure(0, weight=1)
         self._register_text(body)
-        body.insert("1.0", personalise(t.get("body", ""), contact))
+        _footer = (self.camp_footer.get().strip()
+                   if self.__dict__.get("camp_footer") is not None
+                   else self.store.data.get("settings", {}).get(
+                       "footer_text", ""))
+        if (t.get("format") or "Plain text") == "HTML":
+            _html_body = personalise(t.get("body", ""), contact,
+                                     escape_html=True)
+            _rendered = html_to_text(_html_body)
+            if _footer:
+                _rendered += "\n\n--\n" + personalise(_footer, contact)
+            body.insert("1.0", _rendered
+                        + "\n\n----- HTML source -----\n"
+                        + _html_body)
+        else:
+            _text = personalise(t.get("body", ""), contact)
+            if _footer:
+                _text = _text.rstrip() + "\n\n--\n" + personalise(
+                    _footer, contact)
+            body.insert("1.0", _text)
         body.config(state="disabled")
         close_btn = ttk.Button(dlg, text="Close", style="Primary.TButton",
                                command=dlg.destroy)
@@ -3322,36 +3767,19 @@ class App(tk.Tk if tk is not None else object):
         try:
             with open(path, encoding="utf-8") as f:
                 raw = f.read()
-            if path.lower().endswith(".json"):
-                data = json.loads(raw)
-                items = data if isinstance(data, list) else [data]
-            else:
-                lines = raw.splitlines()
-                subject = lines[0].strip() if lines else ""
-                items = [dict(name=os.path.splitext(
-                    os.path.basename(path))[0], subject=subject,
-                    body="\n".join(lines[1:]).strip(),
-                    format="Plain text", reply_to="")]
-            added = 0
+            items = parse_template_import(raw, filename=path)
             for item in items:
-                if not isinstance(item, dict):
-                    continue
-                tpl = dict(
-                    id=new_id("t"),
-                    name=unique_name(
-                        str(item.get("name") or "Imported template"),
-                        [x["name"] for x in self.store.data["templates"]]),
-                    subject=str(item.get("subject", "")),
-                    body=str(item.get("body", "")),
-                    format=item.get("format") if item.get(
-                        "format") in ("Plain text", "HTML")
-                    else "Plain text",
-                    reply_to=str(item.get("reply_to", "")))
-                self.store.data["templates"].append(tpl); added += 1
+                item["id"] = new_id("t")
+                item["name"] = unique_name(
+                    item["name"],
+                    [x["name"] for x in self.store.data["templates"]])
+                self.store.data["templates"].append(item)
             self.store.save(); self.refresh_all()
-            messagebox.showinfo(APP_NAME, f"Imported {added} template(s).")
+            messagebox.showinfo(
+                APP_NAME, f"Imported {len(items)} template(s).")
         except Exception as e:
-            messagebox.showerror(APP_NAME, f"Import failed:\n{e}")
+            messagebox.showerror(
+                APP_NAME, f"Import failed (nothing imported):\n{e}")
 
     def _export_template(self):
         t = self._selected_template()
@@ -3724,8 +4152,9 @@ class App(tk.Tk if tk is not None else object):
                 "providers reject or clip large mail.")
         current = self.camp_attachments.get().strip()
         self.camp_attachments.delete(0, "end")
+        paths = parse_attachment_field(current) + [stored]
         self.camp_attachments.insert(
-            0, (current + ";" if current else "") + stored)
+            0, format_attachment_field(paths))
 
     def _campaign_options(self, quiet=False):
         try:
@@ -3747,11 +4176,9 @@ class App(tk.Tk if tk is not None else object):
 
     def _extra_campaign_options(self):
         attachments = []
-        for part in self.camp_attachments.get().split(";"):
-            part = part.strip()
-            if part:
-                attachments.append(part if os.path.isabs(part)
-                                   else os.path.join(BASE_DIR, part))
+        for part in parse_attachment_field(self.camp_attachments.get()):
+            attachments.append(part if os.path.isabs(part)
+                               else os.path.join(BASE_DIR, part))
         return dict(
             subject_b=self.camp_subject_b.get().strip(),
             ab_enabled=bool(self.camp_ab_var.get()
@@ -3768,7 +4195,7 @@ class App(tk.Tk if tk is not None else object):
         self.camp_ab_var.set(bool(camp.get("ab_enabled")))
         self.camp_attachments.delete(0, "end")
         self.camp_attachments.insert(
-            0, ";".join(camp.get("attachments", [])))
+            0, format_attachment_field(camp.get("attachments", [])))
         self.camp_schedule.delete(0, "end")
         self.camp_schedule.insert(0, camp.get("schedule_at", ""))
         self.camp_window_start.delete(0, "end")
@@ -3863,6 +4290,11 @@ class App(tk.Tk if tk is not None else object):
             return
         self.store.data.setdefault("settings", {})["seed_emails"] = raw
         options = self._campaign_options() or {}
+        try:
+            options["attachments"] = prepare_attachments(
+                options.get("attachments") or [])
+        except Exception as e:
+            messagebox.showerror(APP_NAME, str(e)); return
         reply_to = self.camp_reply.get().strip()
         def work():
             sent = 0
@@ -3968,17 +4400,31 @@ class App(tk.Tk if tk is not None else object):
         if not (name and lst and tpl):
             messagebox.showinfo(APP_NAME, "Give a name and pick a list + template.")
             return
-        self.store.data["campaigns"] = [
-            c for c in self.store.data["campaigns"] if c["name"] != name]
         options = self._campaign_options()
         if options is None:
             return
-        camp = dict(id=new_id("c"),
-            name=name, list=lst["name"], template=tpl["name"], delay=delay,
-            batch_size=_bs, batch_pause=_bp,
+        try:
+            # Typed paths get the same copy + 20 MB refusal (M9).
+            options["attachments"] = prepare_attachments(
+                options.get("attachments") or [])
+        except Exception as e:
+            messagebox.showerror(APP_NAME, str(e)); return
+        self.camp_attachments.delete(0, "end")
+        self.camp_attachments.insert(
+            0, format_attachment_field(options["attachments"]))
+        existing = next((c for c in self.store.data["campaigns"]
+                         if c["name"] == name), None)
+        camp = dict(
+            # Stable identity preserved on save (v1.6 M2).
+            id=existing.get("id") if existing else new_id("c"),
+            name=name, list=lst["name"], template=tpl["name"],
+            list_id=lst.get("id", ""), template_id=tpl.get("id", ""),
+            delay=delay, batch_size=_bs, batch_pause=_bp,
             reply_to=self.camp_reply.get().strip())
         camp.update({k: v for k, v in options.items()
                      if k != "campaign_name"})
+        self.store.data["campaigns"] = [
+            c for c in self.store.data["campaigns"] if c["name"] != name]
         self.store.data["campaigns"].append(camp)
         self.store.save(); self.refresh_all()
         messagebox.showinfo(APP_NAME, f"Campaign '{name}' saved.")
@@ -3988,7 +4434,12 @@ class App(tk.Tk if tk is not None else object):
                   if x["name"] == self.camp_saved.get()), None)
         if c:
             self.camp_name.delete(0, "end"); self.camp_name.insert(0, c["name"])
-            self.camp_list.set(c["list"]); self.camp_tpl.set(c["template"])
+            _lst = next((x for x in self.store.data["lists"]
+                         if x.get("id") == c.get("list_id")), None)
+            _tpl = next((x for x in self.store.data["templates"]
+                         if x.get("id") == c.get("template_id")), None)
+            self.camp_list.set(_lst["name"] if _lst else c["list"])
+            self.camp_tpl.set(_tpl["name"] if _tpl else c["template"])
             self.camp_delay.delete(0, "end"); self.camp_delay.insert(0, str(c["delay"]))
             self.camp_reply.delete(0, "end"); self.camp_reply.insert(0, c.get("reply_to", ""))
             self.camp_batch_size.delete(0, "end")
@@ -4259,6 +4710,12 @@ class App(tk.Tk if tk is not None else object):
                        p.get("campaign_id") or new_id("c"))
         p["campaign_id"] = campaign_id
         options["campaign_id"] = campaign_id
+        try:
+            options["attachments"] = prepare_attachments(
+                options.get("attachments") or [])
+        except Exception as e:
+            return self._send_problem(
+                f"Attachment problem: {e} Nothing was sent.", auto)
         if scheduled_campaign is not None:
             # Cleared only now: validation passed, worker starting.
             scheduled_campaign["schedule_at"] = ""
@@ -4364,7 +4821,8 @@ class App(tk.Tk if tk is not None else object):
                 variant = ""
                 eff_tpl = tpl
                 if options.get("ab_enabled") and options.get("subject_b"):
-                    variant = ab_variant(email, camp_name)
+                    variant = ab_variant(
+                        email, options.get("campaign_id") or camp_name)
                     if variant == "B":
                         eff_tpl = dict(tpl, subject=options["subject_b"])
                 # per-recipient-domain throttling (v1.5 B)
@@ -4625,6 +5083,15 @@ class App(tk.Tk if tk is not None else object):
             side="left", padx=6)
         ttk.Button(bar, text="Restore…", command=self._restore_data).pack(
             side="left")
+        bar2 = ttk.Frame(parent); bar2.pack(fill="x", pady=(0, 10))
+        ttk.Button(bar2, text="Export workspace (zip)…",
+                   command=self._export_workspace).pack(side="left")
+        ttk.Button(bar2, text="Import workspace (zip)…",
+                   command=self._import_workspace).pack(
+                       side="left", padx=6)
+        ttk.Button(bar2, text="Attachment orphans…",
+                   command=self._orphan_attachments_dialog).pack(
+                       side="left")
         self._wrap_label(parent, (
             "Keyboard shortcuts: Ctrl+1…Ctrl+9 switch tabs, F5 "
             "refreshes, Ctrl+T toggles theme, Ctrl+F focuses the "
@@ -4636,6 +5103,89 @@ class App(tk.Tk if tk is not None else object):
             "tracking, no IMAP or DNS lookups. Analytics summarise "
             "only your local send log."), style="Muted.TLabel").pack(
                 anchor="w", fill="x")
+
+    def _export_workspace(self):
+        if not messagebox.askyesno(
+                APP_NAME, "The workspace zip contains your data "
+                "(including SMTP passwords) plus attachments/. "
+                "Keep it private and never share or upload it."
+                "\n\nExport?"):
+            return
+        self.store.save()
+        path = filedialog.asksaveasfilename(
+            defaultextension=".zip", filetypes=[("Zip", "*.zip")],
+            initialfile=f"mailforge-workspace-{date.today().isoformat()}.zip")
+        if not path:
+            return
+        try:
+            count = export_workspace(self.store.data, path)
+            messagebox.showinfo(
+                APP_NAME, f"Workspace exported ({count} attachment "
+                f"file(s)):\n{path}")
+        except Exception as e:
+            messagebox.showerror(APP_NAME, f"Export failed:\n{e}")
+
+    def _import_workspace(self):
+        if not self._guard_not_sending("import a workspace"):
+            return
+        path = filedialog.askopenfilename(
+            filetypes=[("Workspace zip", "*.zip"), ("All", "*.*")])
+        if not path:
+            return
+        if not messagebox.askyesno(
+                APP_NAME, "Import this workspace? Current data is "
+                "kept as a safety copy first, then replaced; "
+                "attachments are extracted alongside."):
+            return
+        try:
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            safety = DATA_FILE + f".before-restore-{stamp}"
+            if os.path.exists(DATA_FILE):
+                atomic_copy(DATA_FILE, safety)
+            data, count = import_workspace(path, dest_base=BASE_DIR)
+            tmp = DATA_FILE + ".restore.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=1, ensure_ascii=False,
+                          allow_nan=False)
+                f.flush(); os.fsync(f.fileno())
+            os.replace(tmp, DATA_FILE)
+            self.store = Store()
+            self._apply_theme(); self.refresh_all()
+            messagebox.showinfo(
+                APP_NAME, f"Workspace imported ({count} attachment "
+                f"file(s)). Safety copy: {safety}")
+        except Exception as e:
+            messagebox.showerror(
+                APP_NAME, f"Import failed; current data kept:\n{e}")
+
+    def _orphan_attachments_dialog(self):
+        orphans = find_orphan_attachments(self.store.data)
+        dlg = tk.Toplevel(self); dlg.title("Attachment orphans")
+        dlg.configure(background=self._palette["bg"])
+        ttk.Label(dlg, padding=8, wraplength=640, text=(
+            "Files in attachments/ that no saved campaign "
+            "references. Deleting them cannot break a saved "
+            "campaign.")).pack(anchor="w")
+        body = tk.Text(dlg, width=78, height=14, wrap="none")
+        body.pack(fill="both", expand=True, padx=8, pady=8)
+        self._register_text(body)
+        body.insert("1.0", "\n".join(orphans)
+                    or "No orphaned attachment files.")
+        body.config(state="disabled")
+        bar = ttk.Frame(dlg); bar.pack(pady=6)
+        def delete_orphans():
+            if orphans and messagebox.askyesno(
+                    APP_NAME, f"Delete {len(orphans)} orphaned "
+                    "attachment file(s)?", parent=dlg):
+                n = delete_orphan_attachments(orphans)
+                dlg.destroy()
+                messagebox.showinfo(
+                    APP_NAME, f"Deleted {n} orphaned file(s).")
+        ttk.Button(bar, text="Delete orphans", style="Danger.TButton",
+                   command=delete_orphans).pack(side="left")
+        ttk.Button(bar, text="Close", style="Primary.TButton",
+                   command=dlg.destroy).pack(side="left", padx=8)
+        self._setup_dialog(dlg)
 
     def _save_settings(self):
         if not self._guard_not_sending("change settings"):
