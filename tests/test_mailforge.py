@@ -626,5 +626,249 @@ class TestRetentionAndData(TempStoreCase):
         self.assertEqual(len(mf.segment_contacts(a, country="pk")), 1)
 
 
+
+def make_worker_app(store=None):
+    """App instance without Tk, wired for _send_worker tests."""
+    app = mf.App.__new__(mf.App)
+    app.store = store or mf.Store()
+    app.send_state = dict(running=True, paused=False, stop=False)
+    app._pending_saves = 0; app._last_flush = 0
+    app._progress_sets = {}; app._pending_suppress = []
+    app._aux_threads = []
+    app.after = lambda ms, fn=None: fn() if fn else None
+    app._say = lambda text: None
+    app.refresh_all = lambda: None
+    app._refresh_servers = lambda: None
+    app._refresh_dashboard = lambda: None
+    app._offer_auto_suppress = lambda: None
+    app._maybe_auto_resume = lambda capped: None
+    class P:
+        def config(self, **kw): pass
+    app.progress = P()
+    return app
+
+
+def srv_dict(sid, host="h", user=None, **kw):
+    d = dict(id=sid, name=sid, host=host,
+             username=user or f"{sid}@example.com",
+             from_email=user or f"{sid}@example.com",
+             daily_limit=100, active=True)
+    d.update(kw)
+    return d
+
+
+class TestBundleA(TempStoreCase):
+    def run_worker(self, app, contacts, servers, options=None):
+        app._send_worker(
+            dict(name="L", contacts=contacts),
+            dict(name="T", subject="Hi", body="B", format="Plain text"),
+            0, servers, camp_name="k", options=options or {})
+
+    def test_h1_all_pre_send_fail_pauses_without_failing(self):
+        app = make_worker_app()
+        orig = mf.smtp_connect
+        mf.smtp_connect = lambda server: (_ for _ in ()).throw(
+            smtplib.SMTPAuthenticationError(535, b"bad"))
+        servers = [srv_dict("a", "h1"), srv_dict("b", "h2")]
+        try:
+            self.run_worker(app, [dict(email="x@example.com"),
+                                  dict(email="y@example.com")], servers)
+        finally:
+            mf.smtp_connect = orig
+        statuses = [r["status"] for r in app.store.data["log"]]
+        self.assertNotIn("failed", statuses)
+        self.assertIn("paused-server-failing", statuses)
+        prog = app.store.data["campaign_progress"].get("k", {})
+        self.assertEqual(prog.get("failed_emails", []), [])
+        # Breaker is 3 consecutive: one failure does NOT auto-disable.
+        self.assertTrue(all(s["active"] for s in servers))
+
+    def test_h2_stop_during_per_minute_wait_no_fabricated_failure(self):
+        import threading as _th
+        app = make_worker_app()
+        sent = []
+        class FakeConn:
+            def send_message(self, msg): sent.append(msg["To"])
+            def quit(self): pass
+            def close(self): pass
+        orig = mf.smtp_connect
+        mf.smtp_connect = lambda server: FakeConn()
+        server = srv_dict("a", "h1", per_minute=1)  # 60s spacing
+        _th.Timer(0.4, lambda: app.send_state.update(stop=True)).start()
+        try:
+            self.run_worker(app, [dict(email="x@example.com"),
+                                  dict(email="y@example.com")], [server])
+        finally:
+            mf.smtp_connect = orig
+        self.assertEqual(sent, ["x@example.com"])
+        statuses = [r["status"] for r in app.store.data["log"]]
+        self.assertNotIn("failed", statuses)
+        prog = app.store.data["campaign_progress"].get("k", {})
+        self.assertEqual(prog.get("failed_emails", []), [])
+        self.assertEqual(prog.get("sent_emails"), ["x@example.com"])
+
+    def test_m4_breaker_three_consecutive_and_health_recipient(self):
+        app = make_worker_app()
+        orig = mf.smtp_connect
+        class FakeConn:
+            def send_message(self, msg):
+                raise smtplib.SMTPResponseException(421, b"try later")
+            def quit(self): pass
+            def close(self): pass
+        mf.smtp_connect = lambda server: FakeConn()
+        server = srv_dict("a", "h1")
+        try:
+            self.run_worker(app, [dict(email=f"u{i}@example.com")
+                                  for i in range(3)], [server])
+        finally:
+            mf.smtp_connect = orig
+        self.assertFalse(server["active"])  # after 3, not after 1
+        self.assertTrue(server.get("auto_disabled"))
+        self.assertEqual(len(server.get("health", [])), 3)
+        # Recipient-level 550 also lands in health history.
+        app2 = make_worker_app()
+        class Fake550:
+            def send_message(self, msg):
+                raise smtplib.SMTPResponseException(550, b"no user")
+            def quit(self): pass
+            def close(self): pass
+        mf.smtp_connect = lambda server: Fake550()
+        server2 = srv_dict("b", "h2")
+        try:
+            self.run_worker(app2, [dict(email="x@example.com")], [server2])
+        finally:
+            mf.smtp_connect = orig
+        self.assertEqual(len(server2.get("health", [])), 1)
+        self.assertFalse(server2["health"][0]["ok"])
+        self.assertTrue(server2["active"])  # recipient fault, no disable
+
+    def test_m4_worker_dedupes_duplicate_servers(self):
+        app = make_worker_app()
+        calls = []
+        orig = mf.smtp_connect
+        def connect(server):
+            calls.append(server["id"])
+            raise smtplib.SMTPAuthenticationError(535, b"bad")
+        mf.smtp_connect = connect
+        dup_a = srv_dict("a", "smtp.example.com", "u@example.com")
+        dup_b = srv_dict("b", "SMTP.example.com", "U@example.com")
+        try:
+            self.run_worker(app, [dict(email="x@example.com")],
+                            [dup_a, dup_b])
+        finally:
+            mf.smtp_connect = orig
+        self.assertEqual(calls, ["a"])  # twin never tried
+
+    def test_m5_validate_v15_fields_and_warmup_capacity(self):
+        for bad in (
+                {"servers": [{"host": "h", "warmup_start_cap": "abc"}]},
+                {"servers": [{"host": "h", "warmup_daily_increase": -1}]},
+                {"servers": [{"host": "h", "warmup_start": "11/12/2026"}]},
+                {"servers": [{"host": "h", "health": "great"}]},
+                {"servers": [{"host": "h", "health": [{"ok": "yes"}]}]},
+                {"servers": [{"host": "h", "auto_disabled": "yes"}]},
+                {"settings": {"footer_text": 42}},
+                {"settings": {"skip_blacklist": "yes"}},
+                {"settings": {"domain_delay": "soon"}},
+                {"settings": {"log_retention_days": 1.5}},
+                {"suppression": {"a@b.co": {"reason": 3}}}):
+            self.assertTrue(mf.validate_data(bad)[1], bad)
+        # Junk warm-up direct call blocks (0), never crashes.
+        self.assertEqual(mf.effective_daily_limit(
+            dict(daily_limit=500, warmup_start_cap="abc")), 0)
+        import datetime as _dt
+        warm = dict(daily_limit=500, warmup_start_cap=50,
+                    warmup_daily_increase=0,
+                    warmup_start=_dt.date.today().isoformat())
+        self.assertEqual(mf.full_daily_capacity([warm]), 50)
+
+    def test_m8_suppression_always_honoured_and_junk_rejected(self):
+        data = mf.empty_data()
+        mf.add_suppression(data, ["gone@example.com", "@spam.example"],
+                           reason="unsubscribe", source="web")
+        data["blacklist"].append("legacy@example.com")  # no metadata
+        meta = data["suppression"]
+        # skip_blacklist=False: suppression STILL blocks.
+        self.assertTrue(mf.is_blocked_recipient(
+            "gone@example.com", data["blacklist"], meta, False))
+        self.assertTrue(mf.is_blocked_recipient(
+            "any@mail.spam.example", data["blacklist"], meta, False))
+        # ...but legacy-only entries pass when skipping is off.
+        self.assertFalse(mf.is_blocked_recipient(
+            "legacy@example.com", data["blacklist"], meta, False))
+        self.assertTrue(mf.is_blocked_recipient(
+            "legacy@example.com", data["blacklist"], meta, True))
+        for junk in ("@.com", "a@.com", "@-bad-.com", "@example",
+                     "not an address", "@exam ple.com"):
+            self.assertEqual(mf.normalise_suppression_entry(junk), "", junk)
+        self.assertEqual(
+            mf.normalise_suppression_entry("Example.COM"), "@example.com")
+        # Subdomain matching is the documented decision.
+        self.assertTrue(mf.is_suppressed("x@a.b.example.com",
+                                         {"@example.com"}))
+        self.assertFalse(mf.is_suppressed("x@notexample.com",
+                                          {"@example.com"}))
+
+    def test_m8_import_header_multiline_and_reason_update(self):
+        rows = mf.parse_suppression_import(
+            'entry,reason,source\n'
+            'a@example.com,"unsubscribed,\nvia footer",web\n'
+            'b@example.com,hard bounce,import\n')
+        self.assertEqual(len(rows), 2)
+        self.assertIn("via footer", rows[0][1])
+        data = mf.empty_data()
+        mf.add_suppression(data, ["a@example.com"], reason="old",
+                           source="manual")
+        added = mf.add_suppression(data, ["a@example.com"],
+                                   reason="unsubscribe", source="web")
+        self.assertEqual(added, 0)
+        self.assertEqual(data["suppression"]["a@example.com"]["reason"],
+                         "unsubscribe")
+        self.assertEqual(data["suppression"]["a@example.com"]["source"],
+                         "web")
+
+    def test_m3_seed_addresses_deduped_and_validated(self):
+        self.assertEqual(
+            mf.parse_seed_addresses("a@example.com, A@example.com; "
+                                    "b@example.com"),
+            ["a@example.com", "b@example.com"])
+        with self.assertRaises(ValueError):
+            mf.parse_seed_addresses("a@example.com, nope")
+
+    def test_h3_m1_invalid_numbers_keep_schedule_and_progress(self):
+        app = make_worker_app()
+        app.send_state = dict(running=False, paused=False, stop=False)
+        app._schedule_notice = ""
+        app.store.data["campaign_progress"]["k"] = dict(
+            sent_emails=["x@example.com"], failed_emails=[],
+            list="L", template="T")
+        camp = dict(id="c1", name="C", list="L", template="T",
+                    schedule_at="2026-12-12 09:00")
+        app.store.data["campaigns"] = [camp]
+        class Var:
+            def __init__(self, v=""): self.v = v
+            def get(self): return self.v
+            def set(self, v): self.v = v
+            def insert(self, i, v): self.v = v
+            def delete(self, a, b): self.v = ""
+        app.camp_name = Var("C"); app.camp_reply = Var("")
+        app._campaign_inputs = lambda: (
+            dict(name="L", contacts=[dict(email="x@example.com")]),
+            dict(name="T", subject="Hi", body="B"), None)
+        app.store.data["servers"] = [srv_dict("a", "h1")]
+        def bad_numbers(quiet=False):
+            app._last_input_error = "Delay must be a number."
+            return None
+        app._campaign_numbers = bad_numbers
+        app._update_button_states = lambda: None
+        ok = app._start_send(auto=True, scheduled_campaign=camp)
+        self.assertFalse(ok)
+        self.assertEqual(camp["schedule_at"], "2026-12-12 09:00")  # H3
+        self.assertEqual(
+            app.store.data["campaign_progress"]["k"]["sent_emails"],
+            ["x@example.com"])  # M1: progress untouched
+        self.assertIn("Delay", app._schedule_notice)  # surfaced, no modal
+
+
 if __name__ == "__main__":
     unittest.main()

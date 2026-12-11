@@ -92,7 +92,8 @@ APP_VERSION = "1.5.0"  # v1.5: integrity, send safely, campaign power, data/insi
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.path.join(BASE_DIR, "mailforge_data.json")
 LEGACY_DATA_FILE = os.path.join(BASE_DIR, "atlas_data.json")  # pre-rename name, migrated on load (T1)
-EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]{2,}$")
+EMAIL_RE = re.compile(r"^[^@\s]+@(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}$")
+DOMAIN_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$")
 
 # ------------------------------------------------------------------
 # Password protection (v1.3)
@@ -470,6 +471,27 @@ def validate_data(loaded):
     if isinstance(delay, bool) or not isinstance(delay, (int, float)) \
             or not math.isfinite(delay) or delay < 0:
         return None, "'settings.delay_seconds' must be a finite number >= 0"
+    # v1.6 M5: type-check every v1.5 settings field — a restored
+    # junk value must be rejected here, never crash the dashboard.
+    for key in ("footer_text", "postal_address", "seed_emails"):
+        if base["settings"].get(key) is not None and not isinstance(
+                base["settings"][key], str):
+            return None, f"'settings.{key}' must be text"
+    for key in ("skip_blacklist", "auto_suppress", "auto_backup"):
+        if key in base["settings"] and not isinstance(
+                base["settings"][key], bool):
+            return None, f"'settings.{key}' must be true or false"
+    _dd = base["settings"].get("domain_delay", 0)
+    if isinstance(_dd, bool) or not isinstance(_dd, (int, float)) \
+            or not math.isfinite(_dd) or _dd < 0:
+        return None, "'settings.domain_delay' must be a finite number >= 0"
+    _ret = base["settings"].get("log_retention_days", 0)
+    if not _is_int(_ret) or _ret < 0:
+        return None, "'settings.log_retention_days' must be a whole number >= 0"
+    for key in ("tested", "test_sent"):
+        if key in base["onboarding"] and not isinstance(
+                base["onboarding"][key], bool):
+            return None, f"'onboarding.{key}' must be true or false"
     # servers
     for srv in base["servers"]:
         for key in ("name", "host", "username", "password", "from_email",
@@ -492,9 +514,44 @@ def validate_data(loaded):
         if sec not in ("STARTTLS", "SSL", "NONE"):
             return None, f"server security {srv.get('security')!r} is not recognised"
         srv["security"] = "None" if sec == "NONE" else sec
-        for flag in ("active", "allow_plain_login"):
+        for flag in ("active", "allow_plain_login", "auto_disabled",
+                     "last_ok"):
             if flag in srv and not isinstance(srv[flag], bool):
                 return None, f"server '{flag}' must be true or false"
+        # v1.6 M5: warm-up / health / auto-disable fields (v1.5).
+        for key in ("warmup_start_cap", "warmup_daily_increase"):
+            value = srv.get(key)
+            if value is None or value == "":
+                srv[key] = None if key == "warmup_start_cap" else 0
+                continue
+            if isinstance(value, str) and value.strip().isdigit():
+                value = int(value.strip())
+            if not _is_int(value) or value < 0:
+                return None, f"server '{key}' must be a whole number >= 0"
+            srv[key] = value
+        _ws = srv.get("warmup_start") or ""
+        if not isinstance(_ws, str):
+            return None, "server 'warmup_start' must be text (YYYY-MM-DD)"
+        if _ws:
+            try:
+                date.fromisoformat(_ws)
+            except ValueError:
+                return None, "server 'warmup_start' must be YYYY-MM-DD"
+        srv["warmup_start"] = _ws
+        health = srv.get("health") or []
+        if not isinstance(health, list) or not all(
+                isinstance(h, dict) for h in health):
+            return None, "server 'health' must be a list of objects"
+        for h in health:
+            if "ok" in h and not isinstance(h["ok"], bool):
+                return None, "server health 'ok' must be true or false"
+            for key in ("time", "error"):
+                if h.get(key) is not None and not isinstance(h[key], str):
+                    return None, f"server health '{key}' must be text"
+        srv["health"] = health[-50:]
+        for key in ("auto_disabled_reason", "last_error"):
+            if srv.get(key) is not None and not isinstance(srv[key], str):
+                return None, f"server '{key}' must be text"
     # lists + contacts
     for lst in base["lists"]:
         if not isinstance(lst.get("name", ""), str):
@@ -536,6 +593,16 @@ def validate_data(loaded):
                 not isinstance(camp["attachments"], list) or not all(
                     isinstance(a, str) for a in camp["attachments"])):
             return None, "campaign 'attachments' must be a list of paths"
+        for key in ("ab_enabled", "auto_resume", "dry_run"):
+            if key in camp and not isinstance(camp[key], bool):
+                return None, f"campaign '{key}' must be true or false"
+        _cd = camp.get("domain_delay", 0)
+        if isinstance(_cd, bool) or not isinstance(_cd, (int, float)) \
+                or _cd < 0:
+            return None, "campaign 'domain_delay' must be a number >= 0"
+        for key in ("cc", "bcc", "list_id", "template_id"):
+            if camp.get(key) is not None and not isinstance(camp[key], str):
+                return None, f"campaign '{key}' must be text"
     for row in base["log"]:
         for k, v in row.items():
             if isinstance(v, (dict, list)):
@@ -561,6 +628,11 @@ def validate_data(loaded):
     if not isinstance(suppression, dict) or not all(
             isinstance(v, dict) for v in suppression.values()):
         return None, "'suppression' must map entries to objects"
+    for _entry, _meta in suppression.items():
+        for key in ("reason", "source", "added", "updated"):
+            if _meta.get(key) is not None and not isinstance(
+                    _meta[key], str):
+                return None, f"suppression '{key}' must be text"
     base["suppression"] = suppression
     theme = str(base["settings"].get("theme", "Light")).strip().lower()
     base["settings"]["theme"] = "Dark" if theme == "dark" else "Light"
@@ -1002,13 +1074,32 @@ def effective_daily_limit(server, today=None):
     if not start_cap:
         return cap
     try:
+        start_cap = int(start_cap)
+        increase = int(server.get("warmup_daily_increase") or 0)
+        cap = None if cap is None else int(cap)
+    except (TypeError, ValueError):
+        return 0  # unreadable warm-up blocks, never crashes/uncaps
+    try:
         start = date.fromisoformat(str(server.get("warmup_start") or ""))
     except ValueError:
         start = today or date.today()
     days = max(0, ((today or date.today()) - start).days)
-    ramp = int(start_cap) + days * int(
-        server.get("warmup_daily_increase") or 0)
-    return ramp if cap is None else min(int(cap), ramp)
+    ramp = start_cap + days * increase
+    return ramp if cap is None else min(cap, ramp)
+
+def full_daily_capacity(servers, today=None):
+    """Sum of warm-up-effective daily caps (v1.6 M5): capacity
+    estimates during a warm-up ramp must not use the raw provider
+    cap. Uncapped servers contribute 0 (unknown, not counted)."""
+    total = 0
+    for srv in servers or []:
+        cap = effective_daily_limit(srv, today=today)
+        if cap:
+            try:
+                total += int(cap)
+            except (TypeError, ValueError):
+                pass
+    return total
 
 def preflight_checks(lst, tpl, servers, sendable, n_suppressed=0,
                      n_invalid=0, footer="", attachments=None,
@@ -1350,21 +1441,26 @@ def csv_safe_cell(value):
     return text
 
 def normalise_suppression_entry(value):
-    """Return a suppression entry (address or @domain) or ''."""
+    """Return a suppression entry (address or @domain) or ''.
+    Junk like '@.com', 'a@.com' or '@-bad-.com' is rejected
+    (v1.6 M8): every domain label must be valid."""
     v = str(value or "").strip().lower().strip(",;")
-    if not v or v.startswith("#"):
+    if not v or v.startswith("#") or " " in v:
         return ""
     if v.startswith("@"):
-        return v if "." in v[1:] and " " not in v else ""
+        return v if DOMAIN_RE.match(v[1:]) else ""
     if EMAIL_RE.match(v):
         return v
-    if re.match(r"^[a-z0-9.-]+\.[a-z]{2,}$", v):
+    if DOMAIN_RE.match(v):
         return "@" + v
     return ""
 
-def add_suppression(data, entries, reason="", source="manual"):
+def add_suppression(data, entries, reason="", source="manual",
+                    update_existing=True):
     """Add entries to blacklist + suppression metadata. Returns
-    count newly added. Existing entries keep their first reason."""
+    count newly added. Re-importing an existing entry updates its
+    reason/source when new ones are supplied (v1.6 M8); the manual
+    editor passes update_existing=False so it never clobbers them."""
     meta = data.setdefault("suppression", {})
     added = 0
     current = set(data.get("blacklist", []))
@@ -1374,9 +1470,15 @@ def add_suppression(data, entries, reason="", source="manual"):
             continue
         if entry not in current:
             current.add(entry); added += 1
-        meta.setdefault(entry, dict(
-            reason=reason, source=source,
-            added=date.today().isoformat()))
+        if entry not in meta:
+            meta[entry] = dict(reason=reason, source=source,
+                               added=date.today().isoformat())
+        elif update_existing and (reason or source):
+            if reason:
+                meta[entry]["reason"] = reason
+            if source:
+                meta[entry]["source"] = source
+            meta[entry]["updated"] = date.today().isoformat()
     data["blacklist"] = sorted(current)
     return added
 
@@ -1385,30 +1487,78 @@ def parse_suppression_import(text):
     email/domain[,reason[,source]] columns. Returns list of
     (entry, reason, source)."""
     rows = []
-    for line in str(text or "").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
+    # csv.reader over the whole text: quoted multiline fields and
+    # a real header row are handled explicitly (v1.6 M8).
+    reader = csv.reader(str(text or "").splitlines())
+    header_words = {"entry", "email", "e-mail", "address", "domain",
+                    "reason", "source", "added"}
+    for parts in reader:
+        if not parts or not any(p.strip() for p in parts):
             continue
-        parts = next(csv.reader([line]))
-        entry = normalise_suppression_entry(parts[0] if parts else "")
+        first = parts[0].strip()
+        if first.startswith("#"):
+            continue
+        if first.lower() in header_words and any(
+                p.strip().lower() in header_words for p in parts[1:]) \
+                or first.lower() in ("entry", "email", "address",
+                                     "domain") and len(parts) > 1 and \
+                parts[1].strip().lower() in ("reason", "source", "added"):
+            continue  # header row
+        entry = normalise_suppression_entry(first)
         if not entry:
             continue
         reason = parts[1].strip() if len(parts) > 1 else ""
         source = parts[2].strip() if len(parts) > 2 else "import"
-        if entry in ("email", "@email"):
-            continue
         rows.append((entry, reason, source or "import"))
     return rows
 
-def is_suppressed(email, entries):
-    """Suppression match: exact address, or a domain entry written
-    as '@example.com' or 'example.com' (v1.5 B)."""
+def suppression_match(email, entries):
+    """Return the entry matching email, or ''. A domain entry
+    '@example.com' matches example.com AND every subdomain
+    (mail.example.com) — documented decision, v1.6 M8."""
     addr = str(email or "").strip().lower()
     if addr in entries:
-        return True
+        return addr
     domain = addr.rsplit("@", 1)[-1] if "@" in addr else ""
-    return bool(domain) and (("@" + domain) in entries
-                             or domain in entries)
+    if not domain:
+        return ""
+    for entry in entries:
+        e = str(entry).strip().lower()
+        edom = e[1:] if e.startswith("@") else (
+            e if "@" not in e else "")
+        if edom and (domain == edom or domain.endswith("." + edom)):
+            return e
+    return ""
+
+def is_suppressed(email, entries):
+    """Suppression match: exact address, or a domain entry written
+    as '@example.com' or 'example.com' (incl. subdomains)."""
+    return bool(suppression_match(email, entries))
+
+def is_blocked_recipient(email, blacklist, suppression_meta,
+                         skip_blacklist=True):
+    """Compliance rule (v1.6 M8): suppression-list entries (those
+    with suppression metadata) are ALWAYS honoured, whatever the
+    skip_blacklist setting says. skip_blacklist=False only lets
+    legacy blacklist-only entries through."""
+    meta_entries = set((suppression_meta or {}).keys())
+    if suppression_match(email, meta_entries):
+        return True
+    if skip_blacklist and suppression_match(email, set(blacklist or [])):
+        return True
+    return False
+
+def parse_seed_addresses(raw):
+    """Seed addresses: validated + de-duplicated (v1.6 M3).
+    Raises ValueError on the first invalid address."""
+    seeds, seen = [], set()
+    for part in re.split(r"[,;\s]+", str(raw or "").strip()):
+        if not part:
+            continue
+        addr = validate_email_address(part, "Seed")
+        if addr.lower() not in seen:
+            seen.add(addr.lower()); seeds.append(addr)
+    return seeds
 
 def ab_variant(email, campaign_key=""):
     """Deterministic A/B subject split: same contact + campaign
@@ -1534,6 +1684,13 @@ class App(tk.Tk if tk is not None else object):
         self._progress_sets = {}  # O(1) resume marking (v1.5 B1)
         self._pending_suppress = []
         self._auto_resume_campaign = ""
+        self._aux_threads = []  # seed/test threads (v1.6 M3)
+        self._schedule_notice = ""
+        self._schedule_declined = set()
+        self._schedule_retry_after = {}
+        self._last_input_error = ""
+        self.dash_notice = None
+        self.send_log = None
         self._last_ui_refresh = 0.0
         self._build_ui()
         self.refresh_all()
@@ -1567,8 +1724,9 @@ class App(tk.Tk if tk is not None else object):
                     json.dump(existing + removed, fh, indent=1)
                 self.store.save()
             prune_old_counts(self.store.data)
-        except Exception:
-            pass
+        except Exception as e:
+            self.store.load_warning = (
+                f"Startup maintenance problem: {e}")
 
     def _periodic_flush(self):
         # Time-based flush even between sends (v1.5 A): pending
@@ -1580,12 +1738,33 @@ class App(tk.Tk if tk is not None else object):
         except Exception:
             pass
 
+    def _set_schedule_notice(self, text):
+        """Persistent dashboard notice for scheduled/auto sends
+        (v1.6 H3): warnings and blocks are surfaced where the user
+        will see them, not in a modal that fires unseen at 3am."""
+        self._schedule_notice = text
+        label = self.__dict__.get("dash_notice")
+        if label is not None:
+            try:
+                label.config(text=text)
+            except Exception:
+                pass
+        if self.__dict__.get("send_log") is not None:
+            try:
+                self._say(text)
+            except Exception:
+                pass
+
     def _schedule_check(self):
         """Fire due scheduled campaigns while the app is open;
         prompt about missed ones; auto-resume capped campaigns
-        when capacity returns (v1.5 C)."""
+        when capacity returns. v1.6 H3: a schedule is cleared
+        ONLY after validation + successful start; a blocked
+        schedule is kept, surfaced on the dashboard, and retried
+        at most every 5 minutes (no modal spam every 30s)."""
         try:
-            if not self.send_state.get("running"):
+            if not self.send_state.get("running") \
+                    and not self._aux_running():
                 now = datetime.now()
                 for camp in list(self.store.data.get("campaigns", [])):
                     when = str(camp.get("schedule_at") or "").strip()
@@ -1597,8 +1776,11 @@ class App(tk.Tk if tk is not None else object):
                         continue
                     if due > now:
                         continue
-                    camp["schedule_at"] = ""  # fire once
-                    self.store.save()
+                    key = (camp.get("id", ""), when)
+                    if key in self._schedule_declined:
+                        continue
+                    if time.time() < self._schedule_retry_after.get(key, 0):
+                        continue
                     self.camp_saved.set(camp["name"])
                     self._load_campaign()
                     if (now - due).total_seconds() > 900:
@@ -1607,20 +1789,36 @@ class App(tk.Tk if tk is not None else object):
                                 f"Campaign '{camp['name']}' was "
                                 f"scheduled for {when} while the app "
                                 "was closed/off. Send it now?"):
+                            self._schedule_declined.add(key)
+                            self._set_schedule_notice(
+                                f"Scheduled campaign '{camp['name']}' "
+                                f"({when}) was not sent. Its schedule "
+                                "is kept — edit or clear it in "
+                                "Campaigns.")
                             continue
-                    self._start_send(auto=True)
+                    if not self._start_send(auto=True,
+                                            scheduled_campaign=camp):
+                        # Blocked: schedule kept (H3), retry later.
+                        self._schedule_retry_after[key] = \
+                            time.time() + 300
                     break
                 pending = getattr(self, "_auto_resume_campaign", "")
-                if pending and not self.send_state.get("running"):
+                if pending and not self.send_state.get("running") \
+                        and not self._aux_running():
                     servers = [x for x in self.store.data["servers"]
                                if x.get("active", True)]
                     caps = [self.store.remaining(x) for x in servers]
                     if servers and (any(c is None for c in caps)
                                     or sum(c or 0 for c in caps) > 0):
-                        self._auto_resume_campaign = ""
-                        self.camp_saved.set(pending)
-                        self._load_campaign()
-                        self._start_send(auto=True)
+                        if time.time() >= getattr(
+                                self, "_auto_resume_retry_after", 0):
+                            self.camp_saved.set(pending)
+                            self._load_campaign()
+                            if self._start_send(auto=True):
+                                self._auto_resume_campaign = ""
+                            else:
+                                self._auto_resume_retry_after = \
+                                    time.time() + 300
         except Exception:
             pass
         try:
@@ -1647,14 +1845,44 @@ class App(tk.Tk if tk is not None else object):
                         "message. Closing now could re-send it on "
                         "resume. Close anyway?"):
                     return
+        aux = [t for t in getattr(self, "_aux_threads", [])
+               if t.is_alive()]
+        if aux:
+            for t in aux:
+                t.join(timeout=20)
+            if any(t.is_alive() for t in aux):
+                if not messagebox.askyesno(
+                        APP_NAME, "A seed/test send is still "
+                        "finishing. Close anyway?"):
+                    return
         self._flush_save(force=True)
         self.destroy()
 
+    def _aux_running(self):
+        self._aux_threads = [t for t in getattr(self, "_aux_threads", [])
+                             if t.is_alive()]
+        return bool(self._aux_threads)
+
+    def _start_aux(self, work):
+        """Run a seed/test thread under mutual exclusion with
+        campaigns (v1.6 M3): tracked so close can wait for it and
+        a campaign cannot start in parallel (cap race)."""
+        thread = threading.Thread(target=work, daemon=True)
+        self._aux_threads.append(thread)
+        thread.start()
+        return thread
+
     def _guard_not_sending(self, action):
-        """Block data mutations while a campaign runs (T12)."""
+        """Block data mutations while a campaign runs (T12) or a
+        seed/test send is in flight (v1.6 M3)."""
         if self.send_state.get("running"):
             messagebox.showinfo(
                 APP_NAME, f"Stop the running campaign before you {action}.")
+            return False
+        if self._aux_running():
+            messagebox.showinfo(
+                APP_NAME, f"Wait for the seed/test send to finish "
+                f"before you {action}.")
             return False
         return True
 
@@ -2208,6 +2436,10 @@ class App(tk.Tk if tk is not None else object):
         self.dash_warning = ttk.Label(parent, text="",
                                       style="Warning.TLabel")
         self.dash_warning.pack(anchor="w")
+        self.dash_notice = ttk.Label(parent, text="",
+                                     style="Warning.TLabel",
+                                     wraplength=820)
+        self.dash_notice.pack(anchor="w")
         # Action bar + footer packed BEFORE any expanding area (V3).
         bar = ttk.Frame(parent); bar.pack(fill="x", pady=6)
         ttk.Button(bar, text="Refresh", command=self._refresh_dashboard).pack(side="left")
@@ -2317,6 +2549,9 @@ class App(tk.Tk if tk is not None else object):
             warning = getattr(self.store, "load_warning", "")
             self.dash_warning.config(
                 text=("Note: " + warning) if warning else "")
+        if self.__dict__.get("dash_notice") is not None:
+            self.dash_notice.config(
+                text=getattr(self, "_schedule_notice", ""))
 
     # ---------------- SMTP servers ---------------------------------
     def _smtp_tab(self):
@@ -2488,7 +2723,7 @@ class App(tk.Tk if tk is not None else object):
                 msg = _friendly_error(e)
                 self.after(0, lambda msg=msg, e=e: messagebox.showerror(
                     APP_NAME, f"Connection failed:\n{msg}\n\nDetails: {e}"))
-        threading.Thread(target=work, daemon=True).start()
+        self._start_aux(work)
 
     def _test_email(self):
         if not self._guard_not_sending("send a test email"):
@@ -2521,15 +2756,23 @@ class App(tk.Tk if tk is not None else object):
             try:
                 send_one(s, contact, tpl)
                 self.store.data.setdefault("onboarding", {})["test_sent"] = True
-                self._log(s, contact["email"], tpl["subject"], "sent", "")
+                record_server_health(s, True, "")
+                self._log(s, contact["email"], tpl["subject"], "sent", "",
+                          campaign="(test email)",
+                          campaign_id="test-email")
                 self._flush_save(force=True)
                 self.after(0, lambda: messagebox.showinfo(
                     APP_NAME, f"Test email sent to {to}."))
             except Exception as e:
+                record_server_health(s, False, _friendly_error(e))
+                self._log(s, contact["email"], tpl["subject"], "failed",
+                          _friendly_error(e), campaign="(test email)",
+                          campaign_id="test-email")
+                self._flush_save(force=True)
                 msg = _friendly_error(e)
                 self.after(0, lambda msg=msg, e=e: messagebox.showerror(
                     APP_NAME, f"Send failed:\n{msg}\n\nDetails: {e}"))
-        threading.Thread(target=work, daemon=True).start()
+        self._start_aux(work)
 
     # ---------------- Contacts -------------------------------------
     def _contacts_tab(self):
@@ -2816,13 +3059,16 @@ class App(tk.Tk if tk is not None else object):
             return
         black = {b.lower() for b in self.store.data["blacklist"]}
         bad = [c for c in lst["contacts"] if not EMAIL_RE.match(c.get("email", ""))]
-        blocked = [c for c in lst["contacts"] if c["email"].lower() in black]
+        # Domain + subdomain entries count too (v1.6 M8).
+        blocked = [c for c in lst["contacts"]
+                   if is_suppressed(c["email"], black)]
         messagebox.showinfo(APP_NAME,
             f"{len(lst['contacts'])} contacts\nValid format: "
             f"{len(lst['contacts'])-len(bad)}\nInvalid format: {len(bad)}\n"
-            f"On blacklist: {len(blocked)}\n\nNote: this checks address "
-            "format and your blacklist. It cannot guarantee a mailbox "
-            "exists - only the receiving server knows that.")
+            f"Suppressed (address, domain or subdomain entry): "
+            f"{len(blocked)}\n\nNote: this checks address "
+            "format and your suppression list. It cannot guarantee a "
+            "mailbox exists - only the receiving server knows that.")
 
     def _filter_list(self):
         # Group 5: non-destructive. The original list is kept; the
@@ -3127,8 +3373,10 @@ class App(tk.Tk if tk is not None else object):
         self._wrap_label(
             self.tab_black,
             "Suppression centre: one entry per line — an address "
-            "(someone@example.com) or a whole domain (@example.com). "
-            "Suppressed recipients are skipped in every campaign. "
+            "(someone@example.com) or a whole domain (@example.com, "
+            "which also covers subdomains like mail.example.com). "
+            "Suppressed recipients are ALWAYS skipped, in every "
+            "campaign, whatever the legacy blacklist setting says. "
             "Import accepts CSV: entry,reason,source.").pack(
                 anchor="w", fill="x", pady=(0, 6))
         frame = ttk.Frame(self.tab_black)
@@ -3179,7 +3427,13 @@ class App(tk.Tk if tk is not None else object):
             else:
                 invalid += 1
         self.store.data["blacklist"] = []
-        add_suppression(self.store.data, entries, source="manual edit")
+        add_suppression(self.store.data, entries, source="manual edit",
+                        update_existing=False)
+        # Prune metadata for entries the user removed.
+        keep = set(self.store.data["blacklist"])
+        self.store.data["suppression"] = {
+            k: v for k, v in self.store.data.get(
+                "suppression", {}).items() if k in keep}
         self.store.save(); self.refresh_all()
         messagebox.showinfo(
             APP_NAME, f"Suppression list saved ({len(entries)} entries"
@@ -3370,9 +3624,10 @@ class App(tk.Tk if tk is not None else object):
             delay = None  # caller must surface this, never guess
         return lst, tpl, delay
 
-    def _campaign_numbers(self):
+    def _campaign_numbers(self, quiet=False):
         """(delay, batch_size, batch_pause) or None after showing
-        the exact numeric error. Typos never silently uncap."""
+        the exact numeric error (quiet: stored for the caller, no
+        modal — scheduled sends, v1.6 H3). Typos never uncap."""
         try:
             delay = parse_float_field(self.camp_delay.get(),
                                       "Delay between emails",
@@ -3384,7 +3639,9 @@ class App(tk.Tk if tk is not None else object):
                 self.camp_batch_pause.get(), "Batch pause",
                 allow_blank=True, minimum=0, maximum=86400) or 0.0
         except ValueError as e:
-            messagebox.showerror(APP_NAME, str(e))
+            self._last_input_error = str(e)
+            if not quiet:
+                messagebox.showerror(APP_NAME, str(e))
             return None
         return delay, batch_size, batch_pause
 
@@ -3392,6 +3649,7 @@ class App(tk.Tk if tk is not None else object):
         # Group 4: count only contacts the sender will actually try.
         black = {b.lower() for b in self.store.data["blacklist"]}
         skip_black = self.store.data["settings"].get("skip_blacklist", True)
+        meta = self.store.data.get("suppression", {})
         sendable, n_black, n_invalid = [], 0, 0
         seen = set()
         for c in lst.get("contacts", []):
@@ -3401,7 +3659,8 @@ class App(tk.Tk if tk is not None else object):
             if email.lower() in seen:  # duplicate row: never mail twice
                 continue
             seen.add(email.lower())
-            if skip_black and is_suppressed(email, black):
+            # Suppression ALWAYS honoured (v1.6 M8).
+            if is_blocked_recipient(email, black, meta, skip_black):
                 n_black += 1; continue
             sendable.append(c)
         return sendable, n_black, n_invalid
@@ -3468,13 +3727,15 @@ class App(tk.Tk if tk is not None else object):
         self.camp_attachments.insert(
             0, (current + ";" if current else "") + stored)
 
-    def _campaign_options(self):
+    def _campaign_options(self, quiet=False):
         try:
             domain_delay = parse_float_field(
                 self.camp_domain_delay.get(), "Per-domain delay",
                 allow_blank=True, minimum=0, maximum=86400) or 0.0
         except ValueError as e:
-            messagebox.showerror(APP_NAME, str(e))
+            self._last_input_error = str(e)
+            if not quiet:
+                messagebox.showerror(APP_NAME, str(e))
             return None
         options = dict(
             campaign_name=self.camp_name.get().strip(),
@@ -3516,9 +3777,9 @@ class App(tk.Tk if tk is not None else object):
         self.camp_window_end.insert(0, camp.get("window_end", ""))
         self.camp_auto_resume_var.set(bool(camp.get("auto_resume")))
 
-    def _preflight(self):
+    def _preflight(self, quiet=False):
         lst, tpl, _delay = self._campaign_inputs()
-        options = self._campaign_options()
+        options = self._campaign_options(quiet=quiet)
         if options is None:
             return None
         sendable, n_black, n_invalid = ([], 0, 0)
@@ -3559,7 +3820,10 @@ class App(tk.Tk if tk is not None else object):
 
     def _seed_test(self):
         """Send the selected template to seed addresses you control,
-        through the first enabled server, respecting its cap."""
+        through the first enabled server, respecting its cap.
+        v1.6 M3: mutually exclusive with campaigns, addresses
+        de-duplicated, neutral sample fields (never a real
+        contact's personal data), cap re-checked per send."""
         if not self._guard_not_sending("send a seed test"):
             return
         lst, tpl, _delay = self._campaign_inputs()
@@ -3574,17 +3838,16 @@ class App(tk.Tk if tk is not None else object):
         default = self.store.data.get("settings", {}).get("seed_emails", "")
         raw = simpledialog.askstring(
             APP_NAME, "Seed addresses (comma separated) — use "
-            "mailboxes you control:", initialvalue=default)
+            "mailboxes you control. Personalisation uses neutral "
+            "sample values, not a real contact:", initialvalue=default)
         if not raw:
             return
-        seeds = []
-        for part in re.split(r"[,;\s]+", raw.strip()):
-            if not part:
-                continue
-            try:
-                seeds.append(validate_email_address(part, "Seed"))
-            except ValueError as e:
-                messagebox.showerror(APP_NAME, str(e)); return
+        try:
+            seeds = parse_seed_addresses(raw)
+        except ValueError as e:
+            messagebox.showerror(APP_NAME, str(e)); return
+        if not seeds:
+            return
         server = servers[0]
         left = self.store.remaining(server)
         if left is not None and left < len(seeds):
@@ -3600,26 +3863,34 @@ class App(tk.Tk if tk is not None else object):
             return
         self.store.data.setdefault("settings", {})["seed_emails"] = raw
         options = self._campaign_options() or {}
-        sample = (lst.get("contacts") or [{}])[0] if lst else {}
+        reply_to = self.camp_reply.get().strip()
         def work():
             sent = 0
             for seed in seeds:
-                contact = dict(sample, email=seed,
-                               name=sample.get("name") or "Seed")
+                if self.store.remaining(server) == 0:
+                    break  # cap reached mid-test: stop, never exceed
+                contact = dict(email=seed, name="Seed",
+                               company="Sample Co", city="Sample City",
+                               country="")
                 try:
                     send_one(server, contact, tpl,
-                             reply_to=self.camp_reply.get().strip(),
+                             reply_to=reply_to,
                              footer=options.get("footer", ""),
                              attachments=options.get("attachments") or [])
                     sent += 1
+                    record_server_health(server, True, "")
                     self._log(server, seed, tpl.get("subject", ""),
                               "sent", "", campaign="(seed test)",
+                              campaign_id="seed-test",
                               template=tpl.get("name", ""),
                               template_id=tpl.get("id", ""))
                 except Exception as e:
+                    record_server_health(server, False,
+                                         _friendly_error(e))
                     self._log(server, seed, tpl.get("subject", ""),
                               "failed", _friendly_error(e),
                               campaign="(seed test)",
+                              campaign_id="seed-test",
                               template=tpl.get("name", ""),
                               template_id=tpl.get("id", ""))
             self._flush_save(force=True)
@@ -3627,7 +3898,7 @@ class App(tk.Tk if tk is not None else object):
                                    messagebox.showinfo(
                                        APP_NAME, f"Seed test sent to "
                                        f"{sent}/{len(seeds)}.")))
-        threading.Thread(target=work, daemon=True).start()
+        self._start_aux(work)
 
     def _check_capacity(self):
         # Group 4: count sendable contacts only; treat uncapped
@@ -3649,8 +3920,7 @@ class App(tk.Tk if tk is not None else object):
         cap = sum(int(r or 0) for r in caps if r is not None)
         uncapped = any(r is None for r in caps)
         blocked = cap == 0 and not uncapped and bool(caps)
-        full_cap = sum(int(s.get("daily_limit") or 0)
-                       for s in _servers if s.get("daily_limit"))
+        full_cap = full_daily_capacity(_servers)  # warm-up aware (M5)
         pm_total = sum(int(s["per_minute"]) for s in _servers
                        if s.get("per_minute")) or None
         days, eta_min = capacity_plan(need, cap, full_cap, delay,
@@ -3859,39 +4129,95 @@ class App(tk.Tk if tk is not None else object):
             self._progress_sets.pop((key, "sent_emails"), None)
             self._progress_sets.pop((key, "failed_emails"), None)
 
-    def _start_send(self, auto=False):
+    def _send_problem(self, message, auto):
+        """Surface a start-send problem: modal for a manual start,
+        persistent dashboard notice for a scheduled/auto start
+        (v1.6 H3 — never an unseen modal, never silent)."""
+        if auto:
+            self._set_schedule_notice(message)
+        else:
+            messagebox.showerror(APP_NAME, message)
+        return False
+
+    def _start_send(self, auto=False, scheduled_campaign=None):
+        """Validate EVERYTHING before mutating any progress
+        (v1.6 M1/H3): numbers, options, preflight and the resume
+        choice all pass before resume state is touched or a
+        schedule is cleared. Returns True iff the worker started."""
         if self.send_state["running"]:
-            messagebox.showinfo(APP_NAME, "A campaign is already running."); return
+            return self._send_problem(
+                "A campaign is already running.", auto)
+        if self._aux_running():
+            return self._send_problem(
+                "A seed/test send is in flight — campaign not "
+                "started. It will be retried if scheduled.", auto)
         lst, tpl, delay = self._campaign_inputs()
-        servers = [s for s in self.store.data["servers"] if s.get("active", True)]
+        servers = [x for x in self.store.data["servers"]
+                   if x.get("active", True)]
         if not lst or not tpl:
-            messagebox.showinfo(APP_NAME, "Pick a contact list and a template."); return
+            return self._send_problem(
+                "Pick a contact list and a template.", auto)
         if not servers:
-            messagebox.showinfo(APP_NAME, "Add at least one SMTP server first."); return
+            return self._send_problem(
+                "Add/enable at least one SMTP server first. "
+                "Scheduled campaign kept, not sent.", auto)
         if not lst.get("contacts"):
-            messagebox.showinfo(APP_NAME, "That contact list is empty."); return
-        # Resume: if this campaign name already sent to some contacts,
-        # offer to continue from there instead of re-sending from the top.
+            return self._send_problem(
+                "That contact list is empty.", auto)
         camp_name = self.camp_name.get().strip()
         if not camp_name:
-            # T5: unnamed campaigns still get resume, under an
-            # automatic name derived from list + template.
             camp_name = f"{lst['name']} -> {tpl['name']}"
             self.camp_name.insert(0, camp_name)
+        # --- validation phase: no progress mutation below here ---
+        numbers = self._campaign_numbers(quiet=auto)
+        if numbers is None:
+            return self._send_problem(
+                getattr(self, "_last_input_error",
+                        "Invalid numeric field.")
+                + " Nothing was sent; resume state unchanged.", auto)
+        delay, batch_size, batch_pause = numbers
+        options = self._campaign_options(quiet=auto)
+        if options is None:
+            return self._send_problem(
+                getattr(self, "_last_input_error", "Invalid option.")
+                + " Nothing was sent; resume state unchanged.", auto)
+        checks = self._preflight(quiet=auto)
+        if checks is None:
+            return self._send_problem(
+                getattr(self, "_last_input_error", "Invalid option.")
+                + " Nothing was sent; resume state unchanged.", auto)
+        errors = [t for level, t in checks if level == "error"]
+        warnings = [t for level, t in checks if level == "warn"]
+        if errors:
+            return self._send_problem(
+                "Preflight blocks this send:\n\n"
+                + "\n".join("✗ " + t for t in errors)
+                + ("\n\nThe schedule is kept and will be retried."
+                   if scheduled_campaign else ""), auto)
+        if warnings and auto:
+            # Honoured + surfaced persistently, not silently
+            # ignored and not a blocking modal (H3).
+            self._set_schedule_notice(
+                f"Campaign '{camp_name}' started automatically "
+                "with preflight warnings: " + "; ".join(warnings))
+        elif warnings and not messagebox.askyesno(
+                APP_NAME, "Preflight warnings:\n\n"
+                + "\n".join("⚠ " + t for t in warnings)
+                + "\n\nSend anyway?"):
+            return False
+        # --- resume decision (still no mutation until chosen) ---
         key = progress_key(camp_name, lst["name"], tpl["name"])
-        resume_emails = set()
         prog = self._progress(key)
+        legacy_key = None
         if prog is None:
-            # Legacy (pre-v1.4) progress was keyed by name only; adopt
-            # it only when its list/template match (or are blank).
             legacy = self._progress(camp_name)
             if legacy and legacy.get("list", "") in ("", lst["name"]) \
                     and legacy.get("template", "") in ("", tpl["name"]):
-                prog = legacy
-                self.store.data["campaign_progress"][key] = prog
-                self.store.data["campaign_progress"].pop(camp_name, None)
+                prog, legacy_key = legacy, camp_name
         already = prog.get("sent_emails", []) if prog else []
         failed_before = prog.get("failed_emails", []) if prog else []
+        resume_emails = set()
+        start_over = False
         if already or failed_before:
             if auto:
                 resume_emails = {e.lower() for e in already}
@@ -3906,40 +4232,39 @@ class App(tk.Tk if tk is not None else object):
                     f"No = start over and send to everyone again."):
                 resume_emails = {e.lower() for e in already}
             else:
-                self._clear_progress(key)
-                self.store.save()
-        p = self.store.data.setdefault("campaign_progress", {}).setdefault(
-            key, dict(sent_emails=[], failed_emails=[], list="", template=""))
+                start_over = True
+        # --- mutation phase: everything validated above ---
+        if legacy_key:
+            self.store.data["campaign_progress"][key] = prog
+            self.store.data["campaign_progress"].pop(legacy_key, None)
+        if start_over:
+            self._clear_progress(key)
+            prog = None
+        p = self.store.data.setdefault(
+            "campaign_progress", {}).setdefault(
+                key, dict(sent_emails=[], failed_emails=[],
+                          list="", template=""))
         p["name"] = camp_name
         p["list"] = lst["name"]; p["template"] = tpl["name"]
+        p["list_id"] = lst.get("id", "")
+        p["template_id"] = tpl.get("id", "")
         p.setdefault("failed_emails", [])
-        self.store.save()
-        numbers = self._campaign_numbers()
-        if numbers is None:
-            return
-        delay, batch_size, batch_pause = numbers
-        checks = self._preflight()
-        if checks is None:
-            return
-        errors = [t for level, t in checks if level == "error"]
-        warnings = [t for level, t in checks if level == "warn"]
-        if errors:
-            messagebox.showerror(
-                APP_NAME, "Preflight blocks this send:\n\n"
-                + "\n".join("✗ " + t for t in errors))
-            return
-        if warnings and not auto and not messagebox.askyesno(
-                APP_NAME, "Preflight warnings:\n\n"
-                + "\n".join("⚠ " + t for t in warnings)
-                + "\n\nSend anyway?"):
-            return
-        options = self._campaign_options()
-        if options is None:
-            return
         options["campaign_name"] = camp_name
         saved = next((c for c in self.store.data["campaigns"]
                       if c["name"] == camp_name), None)
-        options["campaign_id"] = saved.get("id", "") if saved else ""
+        # Stable campaign identity for attribution + A/B (v1.6 M2):
+        # saved id, else an id persisted in progress so an unsaved
+        # campaign keeps its identity across resumes.
+        campaign_id = (saved.get("id", "") if saved else
+                       p.get("campaign_id") or new_id("c"))
+        p["campaign_id"] = campaign_id
+        options["campaign_id"] = campaign_id
+        if scheduled_campaign is not None:
+            # Cleared only now: validation passed, worker starting.
+            scheduled_campaign["schedule_at"] = ""
+            if hasattr(self, "camp_schedule"):
+                self.camp_schedule.delete(0, "end")
+        self.store.save()
         self._current_campaign_name = camp_name
         self._current_auto_resume = bool(options.get("auto_resume"))
         self.send_state = dict(running=True, paused=False, stop=False)
@@ -3952,6 +4277,7 @@ class App(tk.Tk if tk is not None else object):
                   options),
             daemon=True)
         self.send_thread.start()
+        return True
 
     def _pause_send(self):
         if self.send_state["running"]:
@@ -3970,8 +4296,12 @@ class App(tk.Tk if tk is not None else object):
         # refused, DNS) retry the same contact on the next server —
         # nothing was accepted, so no duplicate is possible.
         options = options or {}
+        # Duplicate host+username servers share one cap counter:
+        # send through one of them only (v1.6 M4).
+        servers = dedupe_servers(servers, self.store._counter_key)
         black = {b.lower() for b in self.store.data["blacklist"]}
         skip_black = self.store.data["settings"].get("skip_blacklist", True)
+        suppression_meta = self.store.data.get("suppression", {})
         contacts, _seen = [], set()
         for _c in lst.get("contacts", []):
             _e = (_c.get("email", "") or "").strip().lower()
@@ -4011,7 +4341,8 @@ class App(tk.Tk if tk is not None else object):
                     self.after(0, lambda d=done: self.progress.config(
                         maximum=total, value=d))
                     continue
-                if skip_black and is_suppressed(email, black):
+                if is_blocked_recipient(email, black, suppression_meta,
+                                        skip_black):
                     skipped += 1
                     self._log(None, email, tpl.get("subject", ""),
                               "skipped-blacklist", "", **self._log_meta(options, tpl))
@@ -4047,6 +4378,9 @@ class App(tk.Tk if tk is not None else object):
                         if self.send_state["stop"]:
                             break
                 ok = False; err = ""; attempts = 0; server = None
+                exc = None
+                stopped = False
+                pre_send_failures = 0
                 tried = set()
                 while True:
                     server = None
@@ -4070,6 +4404,7 @@ class App(tk.Tk if tk is not None else object):
                         if wait > 0:
                             self._sleep_interruptible(min(wait, 60))
                             if self.send_state["stop"]:
+                                stopped = True  # H2: explicit state
                                 break
                     ok, err, attempts, exc = send_with_retry_ex(
                         server, contact, eff_tpl, conns,
@@ -4081,11 +4416,17 @@ class App(tk.Tk if tk is not None else object):
                         server_failures[server["id"]] = 0
                         record_server_health(server, True, "")
                         break
+                    # Health records recipient-level failures too
+                    # (v1.6 M4), not only server-level ones.
+                    record_server_health(server, False, err)
+                    if exc is not None and is_pre_send_error(exc):
+                        pre_send_failures += 1
                     if exc is not None and is_server_level_error(exc):
                         n = server_failures.get(server["id"], 0) + 1
                         server_failures[server["id"]] = n
-                        record_server_health(server, False, err)
-                        if n >= 3 or is_pre_send_error(exc):
+                        # Breaker = 3 CONSECUTIVE server-level
+                        # failures, as documented (v1.6 M4).
+                        if n >= 3:
                             broken.add(server["id"])
                             server["active"] = False
                             server["auto_disabled"] = True
@@ -4098,6 +4439,27 @@ class App(tk.Tk if tk is not None else object):
                                 "resume."))
                         if is_pre_send_error(exc) and len(tried) < len(servers):
                             continue  # nothing accepted: try next server
+                    break
+                if stopped or (not ok and self.send_state["stop"]):
+                    # H2: Stop never fabricates a failure.
+                    self.after(0, lambda: self._say(
+                        "Stopped by user. Progress saved - start the "
+                        "same campaign again to resume."))
+                    break
+                if not ok and tried and pre_send_failures == len(tried):
+                    # H1: every attempt failed BEFORE anything was
+                    # accepted (auth/refused/DNS). The recipient is
+                    # NOT failed — auto-pause like capped-out.
+                    capped_out = True
+                    last_send_per_domain[
+                        email.rsplit("@", 1)[-1].lower()] = time.time()
+                    self.after(0, lambda: self._say(
+                        "All servers failed before sending (auth / "
+                        "connection). Campaign auto-paused — nobody "
+                        "was marked failed. Fix the server(s), "
+                        "re-enable if needed, then resume."))
+                    self._log(None, email, "", "paused-server-failing",
+                              err, **self._log_meta(options, tpl, variant))
                     break
                 if server is None and not ok and not tried:
                     self.after(0, lambda: self._say(
@@ -4132,6 +4494,8 @@ class App(tk.Tk if tk is not None else object):
                         sent_since_batch = 0
                 else:
                     failed += 1
+                    last_send_per_domain[
+                        email.rsplit("@", 1)[-1].lower()] = time.time()
                     self._mark_progress_failed(camp_name, email)
                     self._log(server, email, eff_tpl.get("subject", ""),
                               "failed", err,
@@ -4232,7 +4596,9 @@ class App(tk.Tk if tk is not None else object):
             self._settings_entries[key] = entry
         self._settings_vars = {}
         checks = [
-            ("skip_blacklist", "Skip suppressed recipients (recommended)"),
+            ("skip_blacklist",
+             "Skip legacy blacklist entries (the suppression list "
+             "is ALWAYS honoured, whatever this says)"),
             ("auto_suppress",
              "Offer auto-suppress of hard bounces by default"),
             ("auto_backup",
