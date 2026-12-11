@@ -371,10 +371,13 @@ def empty_data():
     return dict(schema_version=SCHEMA_VERSION,
                 servers=[], lists=[], templates=[], campaigns=[],
                 blacklist=[], log=[], daily_counts={}, monthly_counts={},
-                campaign_progress={}, onboarding=dict(tested=False,
-                test_sent=False), settings=dict(
+                campaign_progress={}, suppression={}, onboarding=dict(
+                tested=False, test_sent=False), settings=dict(
                     delay_seconds=5, skip_blacklist=True,
-                    theme="Light"))
+                    theme="Light", footer_text="", postal_address="",
+                    auto_suppress=False, domain_delay=0,
+                    seed_emails="", log_retention_days=0,
+                    auto_backup=True))
                 # NOTE (v1.2, Group 4): batch_size / batch_pause /
                 # verify_before_send were stored but never enforced and
                 # had no UI, so they were removed. Batch pause is now
@@ -538,6 +541,11 @@ def validate_data(loaded):
             if name:
                 item["name"] = unique_name(name, seen_names)
                 seen_names.append(item["name"])
+    suppression = loaded.get("suppression") or {}
+    if not isinstance(suppression, dict) or not all(
+            isinstance(v, dict) for v in suppression.values()):
+        return None, "'suppression' must map entries to objects"
+    base["suppression"] = suppression
     theme = str(base["settings"].get("theme", "Light")).strip().lower()
     base["settings"]["theme"] = "Dark" if theme == "dark" else "Light"
     for key, value in loaded.items():
@@ -750,7 +758,7 @@ class Store:
         # Monthly cap binds even when there is no daily cap, and an
         # unreadable/zero cap blocks rather than uncapping (T8, A).
         left = None
-        cap = server.get("daily_limit")
+        cap = effective_daily_limit(server)
         if cap is not None and cap != "":
             try:
                 cap = int(cap)
@@ -968,6 +976,114 @@ def send_with_retry_ex(server, contact, template, conns,
                             attempt, e)
                 time.sleep(0.2)
     return False, last_err, max_attempts, last_exc
+
+def effective_daily_limit(server, today=None):
+    """Daily cap after the warm-up ramp (v1.5 B): a new server
+    starts at warmup_start_cap and grows by warmup_daily_increase
+    per day from warmup_start, never above the provider cap."""
+    cap = server.get("daily_limit")
+    start_cap = server.get("warmup_start_cap")
+    if not start_cap:
+        return cap
+    try:
+        start = date.fromisoformat(str(server.get("warmup_start") or ""))
+    except ValueError:
+        start = today or date.today()
+    days = max(0, ((today or date.today()) - start).days)
+    ramp = int(start_cap) + days * int(
+        server.get("warmup_daily_increase") or 0)
+    return ramp if cap is None else min(int(cap), ramp)
+
+def preflight_checks(lst, tpl, servers, sendable, n_suppressed=0,
+                     n_invalid=0, footer="", attachments=None,
+                     remaining_total=None):
+    """Advisory preflight checklist (v1.5 B). Returns [(level,
+    text)] with level 'error' (blocks), 'warn' or 'ok'. Heuristics
+    only — deliberately NO fake spam score."""
+    checks = []
+    enabled = [x for x in servers if x.get("active", True)]
+    if not lst:
+        checks.append(("error", "No contact list selected."))
+    if not tpl:
+        checks.append(("error", "No template selected."))
+    if not enabled:
+        checks.append(("error", "No enabled SMTP server."))
+    if lst and not sendable:
+        checks.append(("error", "No sendable contacts (all suppressed, "
+                                "invalid or duplicate)."))
+    if sendable:
+        checks.append(("ok", f"{len(sendable)} sendable recipient(s); "
+                             f"{n_suppressed} suppressed, "
+                             f"{n_invalid} invalid skipped."))
+    if remaining_total is not None and sendable \
+            and remaining_total < len(sendable):
+        checks.append(("warn", f"Today's capped capacity "
+                               f"({remaining_total}) is less than "
+                               f"{len(sendable)} recipients — the "
+                               "campaign will auto-pause at the cap."))
+    if tpl:
+        sample = sendable[0] if sendable else dict(
+            email="sample@example.com", name="Sample")
+        unknown = sorted(set(find_unknown_placeholders(
+            tpl.get("subject", ""), sample)) | set(
+            find_unknown_placeholders(tpl.get("body", ""), sample)))
+        if unknown:
+            checks.append(("warn", "Unknown placeholders left as-is: "
+                           + ", ".join("{" + u + "}" for u in unknown)))
+        subject = tpl.get("subject", "")
+        if not subject.strip():
+            checks.append(("warn", "Subject is empty."))
+        if len(subject) > 78:
+            checks.append(("warn", f"Subject is long ({len(subject)} "
+                                   "chars; many inboxes truncate ~60)."))
+        letters = [c for c in subject if c.isalpha()]
+        if letters and sum(c.isupper() for c in letters) / len(letters) > 0.7 \
+                and len(letters) > 8:
+            checks.append(("warn", "Subject is mostly CAPITAL LETTERS."))
+        if subject.count("!") >= 3:
+            checks.append(("warn", "Subject has many exclamation marks."))
+        body = tpl.get("body", "")
+        links = len(re.findall(r"https?://", body))
+        if links > 10:
+            checks.append(("warn", f"Body contains {links} links."))
+        if (tpl.get("format") == "HTML" and "<img" in body.lower()
+                and len(html_to_text(body)) < 40):
+            checks.append(("warn", "HTML body is mostly images with "
+                                   "little text."))
+        if not body.strip():
+            checks.append(("error", "Template body is empty."))
+    if not footer.strip():
+        checks.append(("warn", "No footer / postal address set — many "
+                               "jurisdictions require a physical "
+                               "address and unsubscribe route. "
+                               "List-Unsubscribe header is added "
+                               "automatically."))
+    else:
+        checks.append(("ok", "Footer/postal block will be appended."))
+    total_attach = 0
+    for path in attachments or []:
+        try:
+            total_attach += os.path.getsize(path)
+        except OSError:
+            checks.append(("error", f"Attachment missing: {path}"))
+    if total_attach > 20 * 1024 * 1024:
+        checks.append(("error", "Attachments total over 20 MB — refused."))
+    elif total_attach > 5 * 1024 * 1024:
+        checks.append(("warn", "Attachments total over 5 MB — many "
+                               "providers reject or clip large mail."))
+    if sendable:
+        domains = {}
+        for c in sendable:
+            d = str(c.get("email", "")).rsplit("@", 1)[-1].lower()
+            domains[d] = domains.get(d, 0) + 1
+        top_domain, top_n = max(domains.items(), key=lambda kv: kv[1])
+        if top_n > 100 and top_n / len(sendable) > 0.5:
+            checks.append(("warn", f"{top_n} recipients share "
+                                   f"@{top_domain} — consider a "
+                                   "per-domain delay."))
+    checks.append(("ok", "No tracking pixels or open/click tracking "
+                         "are used (by design)."))
+    return checks
 
 def dedupe_servers(servers, counter_key):
     """Enabled servers with duplicate host+username counted once
@@ -1222,11 +1338,11 @@ def build_message(server, contact, template, reply_to=None, footer="",
                                filename=os.path.basename(path))
     return msg
 
-def send_one(server, contact, template, reply_to=None):
+def send_one(server, contact, template, reply_to=None, **message_kwargs):
     """Send one real email. Returns (True,'') or (False, error)."""
     conn = smtp_connect(server)
     try:
-        conn.send_message(build_message(server, contact, template, reply_to=reply_to))
+        conn.send_message(build_message(server, contact, template, reply_to=reply_to, **message_kwargs))
     finally:
         try:
             conn.quit()
@@ -1350,7 +1466,7 @@ class App(tk.Tk if tk is not None else object):
                 (self.tab_contacts, "Contacts"), (self.tab_templates, "Templates"),
                 (self.tab_send, "Campaigns / Send"),
                 (self.tab_limits, "Send Limits"),
-                (self.tab_black, "Blacklist"),
+                (self.tab_black, "Suppression"),
                 (self.tab_reports, "Reports / Log")]:
             self.nb.add(tab, text=label)
         self._dashboard_tab(); self._smtp_tab(); self._contacts_tab()
@@ -1542,6 +1658,27 @@ class App(tk.Tk if tk is not None else object):
         self._apply_theme()
         return frame, tree
 
+    def _scrollable(self, parent):
+        """Canvas-scrolled inner frame so tabs fit 900x600 (V1/V2)."""
+        canvas = tk.Canvas(parent, highlightthickness=0,
+                           background=self._palette["bg"])
+        ybar = ttk.Scrollbar(parent, orient="vertical",
+                             command=canvas.yview)
+        canvas.configure(yscrollcommand=ybar.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        ybar.pack(side="right", fill="y")
+        inner = ttk.Frame(canvas)
+        win = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda e: canvas.configure(
+            scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(
+            win, width=e.width))
+        def _wheel(event):
+            canvas.yview_scroll(int(-event.delta / 120) or
+                                (-1 if event.delta > 0 else 1), "units")
+        canvas.bind_all("<MouseWheel>", _wheel, add="+")
+        return inner
+
     def _wrap_label(self, parent, text, style=None):
         """Label whose wraplength follows the window width (V8)."""
         lab = ttk.Label(parent, text=text, style=style or "TLabel")
@@ -1677,7 +1814,8 @@ class App(tk.Tk if tk is not None else object):
                 btn.config(state="normal" if enabled else "disabled")
         srv = bool(getattr(self, "srv_tree", None)
                    and self.srv_tree.selection())
-        for key in ("srv_edit", "srv_delete", "srv_test", "srv_test_email"):
+        for key in ("srv_edit", "srv_delete", "srv_test",
+                    "srv_test_email", "srv_toggle", "srv_health"):
             set_state(key, srv and not running)
         tpl = bool(getattr(self, "tpl_tree", None)
                    and self.tpl_tree.selection())
@@ -1700,8 +1838,10 @@ class App(tk.Tk if tk is not None else object):
 
     # ---------------- Dashboard ------------------------------------
     def _dashboard_tab(self):
+        parent = self._scrollable(self.tab_dash)
+        self._dash_parent = parent
         self.onboard_frame = ttk.LabelFrame(
-            self.tab_dash, text="First run — 3 steps", padding=8)
+            parent, text="First run — 3 steps", padding=8)
         self.onboard_frame.pack(fill="x", pady=(0, 6))
         self.onboard_labels = []
         for _ in range(3):
@@ -1713,7 +1853,7 @@ class App(tk.Tk if tk is not None else object):
             style="Primary.TButton",
             command=lambda: self.nb.select(self.tab_smtp))
         self.onboard_btn.pack(anchor="w", pady=(4, 0))
-        cap_frame = ttk.LabelFrame(self.tab_dash, text="Daily capacity (calendar day)",
+        cap_frame = ttk.LabelFrame(parent, text="Daily capacity (calendar day)",
                                    padding=8)
         cap_frame.pack(fill="x", pady=(0, 6))
         self.dash_total_label = ttk.Label(cap_frame, text="",
@@ -1725,13 +1865,13 @@ class App(tk.Tk if tk is not None else object):
         self.dash_server_bars = ttk.Frame(cap_frame)
         self.dash_server_bars.pack(fill="x")
         # V9: stat rows instead of the monospace text wall.
-        stats = ttk.LabelFrame(self.tab_dash, text="At a glance", padding=8)
+        stats = ttk.LabelFrame(parent, text="At a glance", padding=8)
         stats.pack(fill="x", pady=(0, 6))
         self.dash_stats = {}
         for row, (key, label) in enumerate([
                 ("servers", "SMTP servers"), ("lists", "Contact lists"),
                 ("templates", "Templates"), ("campaigns", "Campaigns"),
-                ("blacklist", "Blacklisted"), ("log", "Emails logged")]):
+                ("blacklist", "Suppressed"), ("log", "Emails logged")]):
             ttk.Label(stats, text=label, style="Muted.TLabel").grid(
                 row=row // 3, column=(row % 3) * 2, sticky="w", padx=(0, 6), pady=2)
             val = ttk.Label(stats, text="0", style="Heading.TLabel")
@@ -1739,17 +1879,17 @@ class App(tk.Tk if tk is not None else object):
                      sticky="w", padx=(0, 24), pady=2)
             self.dash_stats[key] = val
         self.dash_note = self._wrap_label(
-            self.tab_dash,
+            parent,
             "How it works: pick a list + template in Campaigns / Send. "
             "The sender rotates through your servers, skips any server "
             "that has hit its official daily cap, and auto-pauses when "
             "the whole pool is capped.", style="Muted.TLabel")
         self.dash_note.pack(anchor="w", fill="x")
-        self.dash_warning = ttk.Label(self.tab_dash, text="",
+        self.dash_warning = ttk.Label(parent, text="",
                                       style="Warning.TLabel")
         self.dash_warning.pack(anchor="w")
         # Action bar + footer packed BEFORE any expanding area (V3).
-        bar = ttk.Frame(self.tab_dash); bar.pack(fill="x", pady=6)
+        bar = ttk.Frame(parent); bar.pack(fill="x", pady=6)
         ttk.Button(bar, text="Refresh", command=self._refresh_dashboard).pack(side="left")
         ttk.Button(bar, text="Add SMTP server", style="Primary.TButton",
                    command=lambda: self.nb.select(self.tab_smtp)).pack(side="left", padx=6)
@@ -1762,7 +1902,7 @@ class App(tk.Tk if tk is not None else object):
         theme_btn.pack(side="left", padx=6)
         self._tooltip(theme_btn, "Switch between light and dark theme")
         ttk.Button(bar, text="About", command=self._show_about).pack(side="left")
-        ttk.Label(self.tab_dash, text=APP_COPYRIGHT,
+        ttk.Label(parent, text=APP_COPYRIGHT,
                   style="Muted.TLabel").pack(anchor="w")
 
     @staticmethod
@@ -1863,9 +2003,11 @@ class App(tk.Tk if tk is not None else object):
             ("name", "Name", 160, "w", True), ("host", "Host", 190, "w", True),
             ("user", "Username", 200, "w", True),
             ("provider", "Provider", 160, "w", True),
-            ("cap", "Daily cap", 90, "e", False),
-            ("sent", "Sent today", 90, "e", False),
-            ("left", "Remaining", 90, "e", False)])
+            ("cap", "Daily cap", 80, "e", False),
+            ("sent", "Sent today", 80, "e", False),
+            ("left", "Remaining", 80, "e", False),
+            ("enabled", "Enabled", 70, "w", False),
+            ("health", "Health", 170, "w", True)])
         frame.pack(fill="both", expand=True)
         self.srv_tree.bind("<<TreeviewSelect>>",
                            lambda e: self._update_button_states())
@@ -1881,7 +2023,9 @@ class App(tk.Tk if tk is not None else object):
                 ("srv_edit", "Edit", self._edit_server),
                 ("srv_delete", "Delete", self._delete_server),
                 ("srv_test", "Test connection", self._test_server),
-                ("srv_test_email", "Send test email", self._test_email)]:
+                ("srv_test_email", "Send test email", self._test_email),
+                ("srv_toggle", "Enable/Disable", self._toggle_server),
+                ("srv_health", "Health history", self._server_health)]:
             btn = ttk.Button(bar, text=label, command=cmd,
                              style="Danger.TButton" if key == "srv_delete"
                              else "TButton")
@@ -1911,9 +2055,15 @@ class App(tk.Tk if tk is not None else object):
                 "odd" if i % 2 else "even",), values=(
                 s.get("name", ""), f"{s.get('host','')}:{s.get('port','')}",
                 s.get("username", ""), s.get("provider", ""),
-                s.get("daily_limit") if s.get("daily_limit") is not None else "-",
+                effective_daily_limit(s)
+                if effective_daily_limit(s) is not None else "-",
                 self.store.sent_today(s),
-                left if left is not None else "-"))
+                left if left is not None else "-",
+                "yes" if s.get("active", True) else "DISABLED",
+                ("auto-disabled: " + str(s.get("auto_disabled_reason", ""))[:60]
+                 if s.get("auto_disabled") else
+                 "ok" if s.get("last_ok") else
+                 str(s.get("last_error", ""))[:60] or "—")))
         if hasattr(self, "srv_empty"):
             self.srv_empty.pack(anchor="w", pady=(4, 0)) \
                 if not self.store.data["servers"] else self.srv_empty.pack_forget()
@@ -1965,6 +2115,36 @@ class App(tk.Tk if tk is not None else object):
                 x for x in self.store.data["servers"] if x["id"] != s["id"]]
             self.store.save(); self.refresh_all()
 
+    def _toggle_server(self):
+        if not self._guard_not_sending("enable/disable a server"):
+            return
+        s = self._selected_server()
+        if not s:
+            return
+        s["active"] = not s.get("active", True)
+        if s["active"]:
+            s.pop("auto_disabled", None)
+            s.pop("auto_disabled_reason", None)
+        self.store.save(); self.refresh_all()
+
+    def _server_health(self):
+        s = self._selected_server()
+        if not s:
+            return
+        hist = s.get("health", [])
+        text = "\n".join(
+            f"{h.get('time','')}  {'OK' if h.get('ok') else 'FAIL'}  "
+            f"{h.get('error','')}" for h in reversed(hist)) or \
+            "No health history yet — test the connection or send."
+        dlg = tk.Toplevel(self); dlg.title(f"Health — {s.get('name','')}")
+        dlg.configure(background=self._palette["bg"])
+        body = tk.Text(dlg, width=76, height=16, wrap="word")
+        body.pack(fill="both", expand=True, padx=8, pady=8)
+        self._register_text(body)
+        body.insert("1.0", text); body.config(state="disabled")
+        ttk.Button(dlg, text="Close", command=dlg.destroy).pack(pady=6)
+        self._setup_dialog(dlg)
+
     def _test_server(self):
         if not self._guard_not_sending("test a server"):
             return
@@ -1974,11 +2154,14 @@ class App(tk.Tk if tk is not None else object):
         def work():
             try:
                 test_server(s)
+                record_server_health(s, True, "")
                 self.store.data.setdefault("onboarding", {})["tested"] = True
                 self.store.save()
                 self.after(0, lambda: messagebox.showinfo(
                     APP_NAME, f"Connected and logged in to {s['host']} OK."))
             except Exception as e:
+                record_server_health(s, False, _friendly_error(e))
+                self.store.save()
                 msg = _friendly_error(e)
                 self.after(0, lambda msg=msg, e=e: messagebox.showerror(
                     APP_NAME, f"Connection failed:\n{msg}\n\nDetails: {e}"))
@@ -2266,6 +2449,8 @@ class App(tk.Tk if tk is not None else object):
                              else "TButton")
             btn.pack(side="left", padx=6)
             self._state_buttons[key] = btn
+        ttk.Button(bar, text="Preview for a contact…",
+                   command=self._preview_any_contact).pack(side="left", padx=6)
         self._wrap_label(
             self.tab_templates,
             "Placeholders: {name} {email} {company} {city} {country} "
@@ -2285,22 +2470,64 @@ class App(tk.Tk if tk is not None else object):
                 if not self.store.data["templates"] else self.tpl_empty.pack_forget()
         self._update_button_states()
 
-    def _preview_template(self):
+    def _preview_any_contact(self):
+        t = self._selected_template()
+        if not t:
+            messagebox.showinfo(APP_NAME, "Select a template first."); return
+        contacts = []
+        for lst in self.store.data["lists"]:
+            for c in lst.get("contacts", []):
+                contacts.append((lst["name"], c))
+        if not contacts:
+            messagebox.showinfo(APP_NAME, "No contacts yet."); return
+        dlg = tk.Toplevel(self); dlg.title("Preview for a contact")
+        dlg.configure(background=self._palette["bg"])
+        ttk.Label(dlg, text="Search:", padding=6).pack(anchor="w")
+        search_var = tk.StringVar()
+        ttk.Entry(dlg, textvariable=search_var, width=50).pack(
+            fill="x", padx=8)
+        listbox = tk.Listbox(dlg, width=64, height=14)
+        listbox.pack(fill="both", expand=True, padx=8, pady=8)
+        shown = []
+        def refill(*_args):
+            q = search_var.get().strip().lower()
+            shown.clear(); listbox.delete(0, "end")
+            for list_name, c in contacts:
+                label = f"{c.get('email','')}  ({c.get('name','')}) — {list_name}"
+                if q and q not in label.lower():
+                    continue
+                shown.append(c); listbox.insert("end", label)
+                if len(shown) >= 500:
+                    break
+        search_var.trace_add("write", refill); refill()
+        def choose():
+            sel = listbox.curselection()
+            if sel:
+                contact = shown[sel[0]]
+                dlg.destroy()
+                self._preview_template(contact=contact)
+        ttk.Button(dlg, text="Preview", style="Primary.TButton",
+                   command=choose).pack(pady=6)
+        listbox.bind("<Double-Button-1>", lambda e: choose())
+        self._setup_dialog(dlg)
+
+    def _preview_template(self, contact=None):
         # Group 5: render the selected template for the first contact
         # of the first list, or a sample contact if there is no list.
         t = self._selected_template()
         if not t:
             messagebox.showinfo(APP_NAME, "Select a template first."); return
-        contact = None
-        for lst in self.store.data["lists"]:
-            if lst.get("contacts"):
-                contact = lst["contacts"][0]; break
+        note = "(chosen contact)"
+        if contact is None:
+            for lst in self.store.data["lists"]:
+                if lst.get("contacts"):
+                    contact = lst["contacts"][0]; break
         if contact is None:
             contact = dict(email="sample@example.com", name="Sample",
                            company="Sample Co", city="Lahore", country="PK")
             note = "(sample contact — no list yet)"
-        else:
-            note = f"(first contact of '{lst['name']}')"
+        elif note != "(chosen contact)":
+            note = "(first contact)"
         dlg = tk.Toplevel(self)
         dlg.title(f"Preview — {t.get('name','')}")
         dlg.configure(background=self._palette["bg"])
@@ -2377,8 +2604,10 @@ class App(tk.Tk if tk is not None else object):
     def _blacklist_tab(self):
         self._wrap_label(
             self.tab_black,
-            "One email per line. Blacklisted addresses are skipped in "
-            "every campaign. Example:  someone@example.com").pack(
+            "Suppression centre: one entry per line — an address "
+            "(someone@example.com) or a whole domain (@example.com). "
+            "Suppressed recipients are skipped in every campaign. "
+            "Import accepts CSV: entry,reason,source.").pack(
                 anchor="w", fill="x", pady=(0, 6))
         frame = ttk.Frame(self.tab_black)
         frame.pack(fill="both", expand=True)
@@ -2396,9 +2625,10 @@ class App(tk.Tk if tk is not None else object):
         frame.columnconfigure(0, weight=1)
         self._register_text(self.black_text)
         bar = ttk.Frame(self.tab_black); bar.pack(fill="x", pady=8)
-        ttk.Button(bar, text="Save blacklist", style="Primary.TButton",
+        ttk.Button(bar, text="Save suppression list", style="Primary.TButton",
                    command=self._save_blacklist).pack(side="left")
-        ttk.Button(bar, text="Import TXT", command=self._import_blacklist).pack(side="left", padx=6)
+        ttk.Button(bar, text="Import…", command=self._import_blacklist).pack(side="left", padx=6)
+        ttk.Button(bar, text="Export CSV…", command=self._export_suppression).pack(side="left")
         self.black_count = ttk.Label(bar, text="", style="Muted.TLabel")
         self.black_count.pack(side="left", padx=12)
 
@@ -2410,32 +2640,78 @@ class App(tk.Tk if tk is not None else object):
         if hasattr(self, "black_count"):
             n = len(self.store.data["blacklist"])
             self.black_count.config(
-                text=f"{n} blacklisted address(es)" if n else
-                "Blacklist is empty")
+                text=f"{n} suppressed entr(ies)" if n else
+                "Suppression list is empty")
 
     def _save_blacklist(self):
-        if not self._guard_not_sending("change the blacklist"):
+        if not self._guard_not_sending("change the suppression list"):
             return
         raw = self.black_text.get("1.0", "end").splitlines()
-        self.store.data["blacklist"] = sorted(
-            {x.strip().lower() for x in raw if x.strip()})
+        entries, invalid = [], 0
+        for line in raw:
+            if not line.strip():
+                continue
+            entry = normalise_suppression_entry(line)
+            if entry:
+                entries.append(entry)
+            else:
+                invalid += 1
+        self.store.data["blacklist"] = []
+        add_suppression(self.store.data, entries, source="manual edit")
         self.store.save(); self.refresh_all()
-        messagebox.showinfo(APP_NAME, "Blacklist saved.")
+        messagebox.showinfo(
+            APP_NAME, f"Suppression list saved ({len(entries)} entries"
+            + (f", {invalid} invalid line(s) ignored" if invalid else "")
+            + ").")
 
     def _import_blacklist(self):
-        if not self._guard_not_sending("import the blacklist"):
+        if not self._guard_not_sending("import suppression entries"):
             return
-        path = filedialog.askopenfilename(filetypes=[("Text", "*.txt"), ("All", "*.*")])
-        if path:
-            with open(path, encoding="utf-8", errors="ignore") as f:
-                extra = [x.strip().lower() for x in f if x.strip()]
-            self.store.data["blacklist"] = sorted(
-                set(self.store.data["blacklist"]) | set(extra))
-            self.store.save(); self.refresh_all()
+        path = filedialog.askopenfilename(
+            filetypes=[("Text / CSV", "*.txt *.csv"), ("All", "*.*")])
+        if not path:
+            return
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            rows = parse_suppression_import(f.read())
+        if not rows:
+            messagebox.showinfo(APP_NAME, "No valid entries found.")
+            return
+        reason = simpledialog.askstring(
+            APP_NAME, "Reason for these suppressions (e.g. unsubscribe, "
+            "hard bounce) — leave blank to use the file's reasons:") or ""
+        added = 0
+        for entry, file_reason, source in rows:
+            added += add_suppression(
+                self.store.data, [entry],
+                reason=reason or file_reason, source=source)
+        self.store.save(); self.refresh_all()
+        messagebox.showinfo(
+            APP_NAME, f"Imported {added} new suppression entr(ies) "
+            f"({len(rows)} in file).")
+
+    def _export_suppression(self):
+        path = filedialog.asksaveasfilename(
+            defaultextension=".csv", filetypes=[("CSV", "*.csv")],
+            initialfile="mailforge-suppression.csv")
+        if not path:
+            return
+        meta = self.store.data.get("suppression", {})
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["entry", "reason", "source", "added"])
+            for entry in self.store.data["blacklist"]:
+                m = meta.get(entry, {})
+                w.writerow([csv_safe_cell(entry),
+                            csv_safe_cell(m.get("reason", "")),
+                            csv_safe_cell(m.get("source", "")),
+                            csv_safe_cell(m.get("added", ""))])
+        messagebox.showinfo(APP_NAME, f"Suppression list saved:\n{path}")
 
     # ---------------- Campaigns / Send -----------------------------
     def _send_tab(self):
-        form = ttk.Frame(self.tab_send); form.pack(fill="x")
+        parent = self._scrollable(self.tab_send)
+        self._send_parent = parent
+        form = ttk.Frame(parent); form.pack(fill="x")
         form.columnconfigure(0, minsize=190)
         form.columnconfigure(1, weight=1)
         def field(row, label, widget, sticky="ew"):
@@ -2462,16 +2738,41 @@ class App(tk.Tk if tk is not None else object):
         self.camp_batch_pause.insert(0, "0")
         self.camp_reply = field(
             6, "Reply-To (optional):", ttk.Entry(form))
+        self.camp_domain_delay = field(
+            7, "Per-domain delay (seconds, 0 = off):",
+            ttk.Entry(form, width=10), sticky="w")
+        self.camp_domain_delay.insert(0, "0")
+        settings = self.store.data.get("settings", {})
+        self.camp_footer = field(
+            8, "Footer / postal address (appended):",
+            ttk.Entry(form))
+        _footer = settings.get("footer_text", "")
+        if settings.get("postal_address"):
+            _footer = (_footer + " " if _footer else "") + \
+                settings["postal_address"]
+        self.camp_footer.insert(0, _footer)
+        self.camp_auto_suppress_var = tk.BooleanVar(
+            value=bool(settings.get("auto_suppress", False)))
+        ttk.Checkbutton(
+            form, text="Offer to auto-suppress hard bounces "
+            "(550/551/553) after the campaign",
+            variable=self.camp_auto_suppress_var).grid(
+                row=9, column=0, columnspan=2, sticky="w", pady=3)
+        self._extra_campaign_fields(form, field, 10)
         self._wrap_label(
-            form, "All SMTP servers are used in rotation. Servers at "
-            "their official daily cap are skipped automatically.",
+            form, "All enabled SMTP servers are used in rotation. "
+            "Servers at their official daily cap are skipped.",
             style="Muted.TLabel").grid(
-                row=7, column=0, columnspan=2, sticky="w", pady=4)
-        self.capacity_label = self._wrap_label(self.tab_send, "")
+                row=20, column=0, columnspan=2, sticky="w", pady=4)
+        self.capacity_label = self._wrap_label(parent, "")
         self.capacity_label.pack(anchor="w", fill="x")
-        bar = ttk.Frame(self.tab_send); bar.pack(fill="x", pady=6)
+        bar = ttk.Frame(parent); bar.pack(fill="x", pady=6)
         ttk.Button(bar, text="Check capacity",
                    command=self._check_capacity).pack(side="left")
+        ttk.Button(bar, text="Preflight checklist",
+                   command=self._show_preflight).pack(side="left", padx=6)
+        ttk.Button(bar, text="Send seed test…",
+                   command=self._seed_test).pack(side="left")
         ttk.Button(bar, text="Save campaign",
                    command=self._save_campaign).pack(side="left", padx=6)
         start_btn = ttk.Button(bar, text="START SENDING",
@@ -2488,15 +2789,15 @@ class App(tk.Tk if tk is not None else object):
                               command=self._stop_send)
         stop_btn.pack(side="left", padx=6)
         self._state_buttons["send_stop"] = stop_btn
-        self.progress = ttk.Progressbar(self.tab_send, mode="determinate")
+        self.progress = ttk.Progressbar(parent, mode="determinate")
         self.progress.pack(fill="x", pady=4)
         # Saved row packed before the expanding log (V3).
-        saved = ttk.Frame(self.tab_send); saved.pack(fill="x", pady=4)
+        saved = ttk.Frame(parent); saved.pack(fill="x", pady=4)
         ttk.Label(saved, text="Saved campaigns:").pack(side="left")
         self.camp_saved = ttk.Combobox(saved, state="readonly", width=42)
         self.camp_saved.pack(side="left", padx=6)
         ttk.Button(saved, text="Load", command=self._load_campaign).pack(side="left")
-        log_frame = ttk.Frame(self.tab_send)
+        log_frame = ttk.Frame(parent)
         log_frame.pack(fill="both", expand=True)
         self.send_log = tk.Text(log_frame, height=10, wrap="word")
         ybar = ttk.Scrollbar(log_frame, orient="vertical",
@@ -2566,6 +2867,145 @@ class App(tk.Tk if tk is not None else object):
                 n_black += 1; continue
             sendable.append(c)
         return sendable, n_black, n_invalid
+
+    def _extra_campaign_fields(self, form, field, row):
+        """Bundle C fields (A/B, schedule, attachments) hook."""
+        self._extra_row = row
+
+    def _campaign_options(self):
+        try:
+            domain_delay = parse_float_field(
+                self.camp_domain_delay.get(), "Per-domain delay",
+                allow_blank=True, minimum=0, maximum=86400) or 0.0
+        except ValueError as e:
+            messagebox.showerror(APP_NAME, str(e))
+            return None
+        options = dict(
+            campaign_name=self.camp_name.get().strip(),
+            footer=self.camp_footer.get().strip(),
+            domain_delay=domain_delay,
+            auto_suppress=bool(self.camp_auto_suppress_var.get()))
+        options.update(self._extra_campaign_options())
+        return options
+
+    def _extra_campaign_options(self):
+        return {}
+
+    def _load_extra_campaign(self, camp):
+        pass
+
+    def _preflight(self):
+        lst, tpl, _delay = self._campaign_inputs()
+        options = self._campaign_options()
+        if options is None:
+            return None
+        sendable, n_black, n_invalid = ([], 0, 0)
+        if lst:
+            sendable, n_black, n_invalid = self._sendable_contacts(lst)
+        servers = dedupe_servers(self.store.data["servers"],
+                                 self.store._counter_key)
+        caps = [self.store.remaining(x) for x in servers]
+        remaining = (None if any(c is None for c in caps)
+                     else sum(caps))
+        return preflight_checks(
+            lst, tpl, self.store.data["servers"], sendable,
+            n_black, n_invalid, footer=options.get("footer", ""),
+            attachments=options.get("attachments") or [],
+            remaining_total=remaining)
+
+    def _show_preflight(self):
+        checks = self._preflight()
+        if checks is None:
+            return
+        dlg = tk.Toplevel(self); dlg.title("Preflight checklist")
+        dlg.configure(background=self._palette["bg"])
+        ttk.Label(dlg, padding=8, wraplength=640, text=(
+            "Advisory checks only — no spam score is calculated, "
+            "because no local heuristic can honestly predict "
+            "inbox placement.")).pack(anchor="w")
+        body = tk.Text(dlg, width=78, height=16, wrap="word")
+        body.pack(fill="both", expand=True, padx=8, pady=8)
+        self._register_text(body)
+        icons = {"error": "✗ BLOCKS:", "warn": "⚠", "ok": "✓"}
+        body.insert("1.0", "\n".join(
+            f"{icons.get(level, level)} {text}"
+            for level, text in checks))
+        body.config(state="disabled")
+        ttk.Button(dlg, text="Close", style="Primary.TButton",
+                   command=dlg.destroy).pack(pady=6)
+        self._setup_dialog(dlg)
+
+    def _seed_test(self):
+        """Send the selected template to seed addresses you control,
+        through the first enabled server, respecting its cap."""
+        if not self._guard_not_sending("send a seed test"):
+            return
+        lst, tpl, _delay = self._campaign_inputs()
+        if not tpl:
+            messagebox.showinfo(APP_NAME, "Pick a template first.")
+            return
+        servers = [x for x in self.store.data["servers"]
+                   if x.get("active", True)]
+        if not servers:
+            messagebox.showinfo(APP_NAME, "Add/enable an SMTP server first.")
+            return
+        default = self.store.data.get("settings", {}).get("seed_emails", "")
+        raw = simpledialog.askstring(
+            APP_NAME, "Seed addresses (comma separated) — use "
+            "mailboxes you control:", initialvalue=default)
+        if not raw:
+            return
+        seeds = []
+        for part in re.split(r"[,;\s]+", raw.strip()):
+            if not part:
+                continue
+            try:
+                seeds.append(validate_email_address(part, "Seed"))
+            except ValueError as e:
+                messagebox.showerror(APP_NAME, str(e)); return
+        server = servers[0]
+        left = self.store.remaining(server)
+        if left is not None and left < len(seeds):
+            messagebox.showinfo(
+                APP_NAME, f"Server '{server.get('name','')}' has only "
+                f"{left} send(s) left under its cap; seed test of "
+                f"{len(seeds)} would exceed it. Nothing sent.")
+            return
+        if not messagebox.askyesno(
+                APP_NAME, f"Send '{tpl.get('name','')}' to "
+                f"{len(seeds)} seed address(es) via "
+                f"{server.get('name','')}?"):
+            return
+        self.store.data.setdefault("settings", {})["seed_emails"] = raw
+        options = self._campaign_options() or {}
+        sample = (lst.get("contacts") or [{}])[0] if lst else {}
+        def work():
+            sent = 0
+            for seed in seeds:
+                contact = dict(sample, email=seed,
+                               name=sample.get("name") or "Seed")
+                try:
+                    send_one(server, contact, tpl,
+                             reply_to=self.camp_reply.get().strip(),
+                             footer=options.get("footer", ""),
+                             attachments=options.get("attachments") or [])
+                    sent += 1
+                    self._log(server, seed, tpl.get("subject", ""),
+                              "sent", "", campaign="(seed test)",
+                              template=tpl.get("name", ""),
+                              template_id=tpl.get("id", ""))
+                except Exception as e:
+                    self._log(server, seed, tpl.get("subject", ""),
+                              "failed", _friendly_error(e),
+                              campaign="(seed test)",
+                              template=tpl.get("name", ""),
+                              template_id=tpl.get("id", ""))
+            self._flush_save(force=True)
+            self.after(0, lambda: (self.refresh_all(),
+                                   messagebox.showinfo(
+                                       APP_NAME, f"Seed test sent to "
+                                       f"{sent}/{len(seeds)}.")))
+        threading.Thread(target=work, daemon=True).start()
 
     def _check_capacity(self):
         # Group 4: count sendable contacts only; treat uncapped
@@ -2638,10 +3078,16 @@ class App(tk.Tk if tk is not None else object):
             return
         self.store.data["campaigns"] = [
             c for c in self.store.data["campaigns"] if c["name"] != name]
-        self.store.data["campaigns"].append(dict(id=new_id("c"),
+        options = self._campaign_options()
+        if options is None:
+            return
+        camp = dict(id=new_id("c"),
             name=name, list=lst["name"], template=tpl["name"], delay=delay,
             batch_size=_bs, batch_pause=_bp,
-            reply_to=self.camp_reply.get().strip()))
+            reply_to=self.camp_reply.get().strip())
+        camp.update({k: v for k, v in options.items()
+                     if k != "campaign_name"})
+        self.store.data["campaigns"].append(camp)
         self.store.save(); self.refresh_all()
         messagebox.showinfo(APP_NAME, f"Campaign '{name}' saved.")
 
@@ -2657,6 +3103,12 @@ class App(tk.Tk if tk is not None else object):
             self.camp_batch_size.insert(0, str(c.get("batch_size", 50)))
             self.camp_batch_pause.delete(0, "end")
             self.camp_batch_pause.insert(0, str(c.get("batch_pause", 0)))
+            self.camp_domain_delay.delete(0, "end")
+            self.camp_domain_delay.insert(0, str(c.get("domain_delay", 0)))
+            self.camp_footer.delete(0, "end")
+            self.camp_footer.insert(0, c.get("footer", ""))
+            self.camp_auto_suppress_var.set(bool(c.get("auto_suppress")))
+            self._load_extra_campaign(c)
 
     # ---------------- Send engine (real SMTP, limits enforced) -----
     def _flush_save(self, force=False):
@@ -2796,13 +3248,36 @@ class App(tk.Tk if tk is not None else object):
         if numbers is None:
             return
         delay, batch_size, batch_pause = numbers
+        checks = self._preflight()
+        if checks is None:
+            return
+        errors = [t for level, t in checks if level == "error"]
+        warnings = [t for level, t in checks if level == "warn"]
+        if errors:
+            messagebox.showerror(
+                APP_NAME, "Preflight blocks this send:\n\n"
+                + "\n".join("✗ " + t for t in errors))
+            return
+        if warnings and not messagebox.askyesno(
+                APP_NAME, "Preflight warnings:\n\n"
+                + "\n".join("⚠ " + t for t in warnings)
+                + "\n\nSend anyway?"):
+            return
+        options = self._campaign_options()
+        if options is None:
+            return
+        options["campaign_name"] = camp_name
+        saved = next((c for c in self.store.data["campaigns"]
+                      if c["name"] == camp_name), None)
+        options["campaign_id"] = saved.get("id", "") if saved else ""
         self.send_state = dict(running=True, paused=False, stop=False)
         self._update_button_states()
         _reply_to = self.camp_reply.get().strip() if hasattr(self, "camp_reply") else ""
         self.send_thread = threading.Thread(
             target=self._send_worker,
             args=(lst, tpl, delay, servers, key, resume_emails,
-                  max(0, batch_size), max(0.0, batch_pause), _reply_to),
+                  max(0, batch_size), max(0.0, batch_pause), _reply_to,
+                  options),
             daemon=True)
         self.send_thread.start()
 
@@ -2940,10 +3415,15 @@ class App(tk.Tk if tk is not None else object):
                         record_server_health(server, False, err)
                         if n >= 3 or is_pre_send_error(exc):
                             broken.add(server["id"])
+                            server["active"] = False
+                            server["auto_disabled"] = True
+                            server["auto_disabled_reason"] = err
                             self.after(0, lambda s=server, e=err: self._say(
                                 f"Server '{s.get('name','')}' taken out of "
-                                f"rotation (server-level failure: {e}). "
-                                "Fix it and restart/resume to use it again."))
+                                f"rotation and AUTO-DISABLED "
+                                f"(server-level failure: {e}). Fix it, "
+                                "re-enable it in SMTP Servers, then "
+                                "resume."))
                         if is_pre_send_error(exc) and len(tried) < len(servers):
                             continue  # nothing accepted: try next server
                     break
@@ -3171,6 +3651,9 @@ class ServerDialog(tk.Toplevel if tk is not None else object):
         ("from_name", "From name"),
         ("daily_limit", "Daily limit (auto-filled from provider, editable)"),
         ("per_minute", "Per-minute limit (optional)"),
+        ("warmup_start_cap", "Warm-up: start cap/day (blank = off)"),
+        ("warmup_daily_increase", "Warm-up: increase per day"),
+        ("warmup_start", "Warm-up: start date YYYY-MM-DD (blank = today)"),
     ]
     def __init__(self, parent, server=None):
         super().__init__(parent)
@@ -3309,6 +3792,18 @@ class ServerDialog(tk.Toplevel if tk is not None else object):
             _pm = parse_int_field(self.entries["per_minute"].get(),
                                   "Per-minute limit", allow_blank=True,
                                   minimum=0)
+            _warm_cap = parse_int_field(
+                self.entries["warmup_start_cap"].get(),
+                "Warm-up start cap", allow_blank=True, minimum=1)
+            _warm_inc = parse_int_field(
+                self.entries["warmup_daily_increase"].get(),
+                "Warm-up daily increase", allow_blank=True,
+                minimum=0) or 0
+            _warm_start = self.entries["warmup_start"].get().strip()
+            if _warm_cap and not _warm_start:
+                _warm_start = date.today().isoformat()
+            if _warm_start:
+                date.fromisoformat(_warm_start)  # validate
         except ValueError as e:
             messagebox.showerror(APP_NAME, str(e), parent=self)
             return
@@ -3355,6 +3850,9 @@ class ServerDialog(tk.Toplevel if tk is not None else object):
             from_email=from_email,
             from_name=self.entries["from_name"].get().strip(),
             daily_limit=_daily, per_minute=_pm,
+            warmup_start_cap=_warm_cap,
+            warmup_daily_increase=_warm_inc,
+            warmup_start=_warm_start,
             monthly_limit=getattr(self, "_monthly_limit", None),
             security=security,
             active=getattr(self, "_orig_active", True),

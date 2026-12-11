@@ -454,5 +454,68 @@ class TestCircuitBreaker(TempStoreCase):
         self.assertEqual(len(prog["sent_emails"]), 50)
 
 
+
+class TestSuppression(unittest.TestCase):
+    def test_domain_and_address_entries(self):
+        entries = {"bad@example.com", "@spam.example"}
+        self.assertTrue(mf.is_suppressed("bad@example.com", entries))
+        self.assertTrue(mf.is_suppressed("anyone@spam.example", entries))
+        self.assertFalse(mf.is_suppressed("ok@example.com", entries))
+
+    def test_import_export_metadata(self):
+        rows = mf.parse_suppression_import(
+            "entry,reason,source\na@example.com,unsubscribe,web\n"
+            "example.org,hard bounce,import\nnot valid!!\n")
+        # header row 'entry' is not a valid entry and is skipped
+        self.assertEqual(rows[0], ("a@example.com", "unsubscribe", "web"))
+        self.assertEqual(rows[1][0], "@example.org")
+        data = mf.empty_data()
+        added = mf.add_suppression(data, ["A@example.com", "@x.example"],
+                                   reason="unsubscribe", source="test")
+        self.assertEqual(added, 2)
+        self.assertEqual(data["suppression"]["a@example.com"]["reason"],
+                         "unsubscribe")
+        self.assertEqual(mf.add_suppression(data, ["a@example.com"]), 0)
+
+
+class TestPreflightAndWarmup(TempStoreCase):
+    def test_preflight_blocks_and_warns_without_score(self):
+        checks = mf.preflight_checks(
+            dict(name="L"), dict(name="T", subject="HELLO WORLD!!!",
+                                 body="Buy now", format="Plain text"),
+            [dict(active=True)], [dict(email="a@example.com")],
+            footer="")
+        levels = [c[0] for c in checks]
+        self.assertIn("warn", levels)
+        self.assertFalse(any("score" in c[1].lower() and
+                             any(ch.isdigit() for ch in c[1])
+                             for c in checks))
+        blocked = mf.preflight_checks(None, None, [], [])
+        self.assertTrue(any(c[0] == "error" for c in blocked))
+
+    def test_warmup_ramp_caps_remaining(self):
+        import datetime as _dt
+        srv = dict(id="s", host="h", username="u", daily_limit=500,
+                   warmup_start_cap=50, warmup_daily_increase=50,
+                   warmup_start="2026-12-01")
+        self.assertEqual(mf.effective_daily_limit(
+            srv, today=_dt.date(2026, 12, 1)), 50)
+        self.assertEqual(mf.effective_daily_limit(
+            srv, today=_dt.date(2026, 12, 11)), 500)  # capped by provider
+        store = mf.Store()
+        srv2 = dict(srv, warmup_start=_dt.date.today().isoformat())
+        self.assertEqual(store.remaining(srv2), 50)
+
+    def test_footer_appended_and_fallback_placeholder(self):
+        srv = dict(username="me@example.com", from_email="me@example.com")
+        msg = mf.build_message(
+            srv, dict(email="you@example.com", name=""),
+            dict(subject="Hi {name:friend}", body="Hello {name:friend}",
+                 format="Plain text"),
+            footer="Acme Ltd, 1 High Street")
+        self.assertEqual(msg["Subject"], "Hi friend")
+        self.assertIn("Acme Ltd", msg.get_content())
+
+
 if __name__ == "__main__":
     unittest.main()
