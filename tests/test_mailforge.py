@@ -1024,5 +1024,143 @@ class TestBundleB(TempStoreCase):
                                      filename="t.txt")
 
 
+
+class TestBundleC(TempStoreCase):
+    def test_dns_checklist_records_no_lookup(self):
+        text = mf.dns_checklist("example.com", "Google Workspace",
+                                "smtp.gmail.com")
+        self.assertIn("v=spf1 include:_spf.google.com -all", text)
+        self.assertIn("_dmarc.example.com", text)
+        self.assertIn("v=DMARC1; p=none; rua=mailto:dmarc@example.com",
+                      text)
+        self.assertIn("_domainkey.example.com", text)
+        self.assertIn("does not look up DNS", text)
+
+    def test_preflight_m7_completion(self):
+        contacts = [dict(email="a@example.com", name="A",
+                         consent_source="web", consent_date="2026-01-01"),
+                    dict(email="b@example.com",
+                         consent_source="", consent_date="bad-date")]
+        checks = mf.preflight_checks(
+            dict(name="L"),
+            dict(name="T", subject="Hi {name} {nmae}",
+                 body="Hello {company:friend} {city}",
+                 format="Plain text"),
+            [dict(active=True, name="S", host="smtp.other.example",
+                  username="u@other.example",
+                  from_email="me@example.com",
+                  provider="Custom / Own server")],
+            contacts, footer="Acme",
+            subject_b="HELLO WORLD THIS IS SUBJECT B!!!",
+            reply_to="not-an-email",
+            cc=["cc@example.com"], remaining_total=2)
+        text = "\n".join(t for _l, t in checks)
+        self.assertIn("{nmae} for 2 contact(s)", text)
+        self.assertIn("{city} for 2 contact(s)", text)
+        self.assertIn("Fallback will fire", text)
+        self.assertIn("Subject B is mostly CAPITAL", text)
+        self.assertIn("Reply-To", text)
+        self.assertTrue(any(l == "error" and "Reply-To" in t
+                            for l, t in checks))
+        self.assertIn("From domain @example.com differs", text)
+        self.assertIn("consent source/date", text)
+        self.assertIn("consent date(s) are not", text)
+        self.assertIn("Footer looks short", text)
+        self.assertIn("no visible unsubscribe", text)
+        # CC makes recipients 4 > remaining 2: capacity warning.
+        self.assertIn("less than 4 recipients", text)
+
+    def test_preflight_encoded_attachment_and_duplicates(self):
+        path = os.path.join(self.tmp.name, "big.bin")
+        with open(path, "wb") as f:
+            f.write(b"x" * (4 * 1024 * 1024))
+        checks = mf.preflight_checks(
+            dict(name="L"), dict(name="T", subject="Hi", body="B",
+                                 format="Plain text"),
+            [dict(active=True, name="S", host="h",
+                  username="me@example.com",
+                  from_email="me@example.com")],
+            [dict(email="a@example.com", consent_source="web",
+                  consent_date="2026-01-01")],
+            footer="Acme Ltd, 1 High Street. Unsubscribe anytime.",
+            attachments=[path, path])
+        text = "\n".join(t for _l, t in checks)
+        self.assertIn("Duplicate attachment", text)
+        self.assertIn("encode to ~5 MB", text)  # 4MB * 1.37
+
+    def test_eta_honesty_m6(self):
+        _d, eta_plain = mf.capacity_plan(100, 1000, 1000, delay=0)
+        _d, eta_domain = mf.capacity_plan(
+            100, 1000, 1000, delay=0, domain_delay=30,
+            max_domain_share=1.0)
+        self.assertAlmostEqual(eta_domain, 50.0)
+        _d, eta_attach = mf.capacity_plan(
+            100, 1000, 1000, delay=0,
+            attachment_bytes=10 * 1024 * 1024)
+        self.assertGreater(eta_attach, eta_plain + 20)
+        days, _eta = mf.capacity_plan(100, 1000, 1000, delay=60,
+                                      window_minutes=30)
+        self.assertGreaterEqual(days, 4)  # 100min in 30min windows
+        # CC/BCC recipients count against caps.
+        days, _eta = mf.capacity_plan(100, 150, 100, delay=0,
+                                      recipients_per_message=2)
+        self.assertEqual(days, 2)
+
+    def test_cc_bcc_headers_and_cap_counting(self):
+        srv = dict(username="me@example.com",
+                   from_email="me@example.com")
+        msg = mf.build_message(
+            srv, dict(email="you@example.com"),
+            dict(subject="Hi", body="B", format="Plain text"),
+            cc=["cc@example.com"], bcc=["bcc@example.com"])
+        self.assertEqual(msg["Cc"], "cc@example.com")
+        self.assertEqual(msg["Bcc"], "bcc@example.com")
+        self.assertEqual(mf.parse_address_list(
+            "a@example.com, A@example.com; b@example.com"),
+            ["a@example.com", "b@example.com"])
+        store = mf.Store()
+        server = dict(id="s", host="h", username="u", daily_limit=10)
+        store.record_sent(server, count=3)
+        self.assertEqual(store.remaining(server), 7)
+
+    def test_dry_run_summary_and_consent_parse(self):
+        summary = mf.dry_run_summary(
+            [dict(email="a@example.com"), dict(email="b@example.com")],
+            1, 1, dict(cc=["cc@example.com"], ab_enabled=True,
+                       subject_b="B", campaign_id="c1"),
+            remaining_total=10)
+        self.assertIn("DRY RUN", summary)
+        self.assertIn("Recipients counting CC/BCC: 4", summary)
+        self.assertIn("A/B split", summary)
+        contacts, _skipped, _note = mf.parse_contacts(
+            "email,name,consent_source,consent_date\n"
+            "a@example.com,A,web form,2026-01-01\n")
+        self.assertEqual(contacts[0]["consent_source"], "web form")
+        self.assertEqual(contacts[0]["consent_date"], "2026-01-01")
+
+    def test_worker_cc_counts_toward_cap(self):
+        app = make_worker_app()
+        sent = []
+        class FakeConn:
+            def send_message(self, msg): sent.append(msg)
+            def quit(self): pass
+            def close(self): pass
+        orig = mf.smtp_connect
+        mf.smtp_connect = lambda server: FakeConn()
+        server = srv_dict("a", "h1", daily_limit=10)
+        try:
+            app._send_worker(
+                dict(name="L", contacts=[dict(email="x@example.com")]),
+                dict(name="T", subject="Hi", body="B",
+                     format="Plain text"),
+                0, [server], camp_name="k",
+                options=dict(cc=["cc@example.com"],
+                             bcc=["bcc@example.com"]))
+        finally:
+            mf.smtp_connect = orig
+        self.assertEqual(sent[0]["Cc"], "cc@example.com")
+        self.assertEqual(app.store.sent_today(server), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -845,24 +845,25 @@ class Store:
         if host or user:
             return f"{host}|{user}"
         return str(server.get("id", ""))
-    def record_sent(self, server):
+    def record_sent(self, server, count=1):
         if not server:
             return
         with self._save_lock:
-            self._record_sent_locked(server)
-    def _record_sent_locked(self, server):
+            self._record_sent_locked(server, count=count)
+    def _record_sent_locked(self, server, count=1):
+        count = max(1, int(count or 1))
         today = date.today().isoformat()
         day = self.data.setdefault("daily_counts", {}).setdefault(today, {})
         key = self._counter_key(server)
-        day[key] = int(day.get(key, 0)) + 1
+        day[key] = int(day.get(key, 0)) + count
         month = self.data.setdefault("monthly_counts", {}).setdefault(
             today[:7], {})
-        month[key] = int(month.get(key, 0)) + 1
+        month[key] = int(month.get(key, 0)) + count
         # Group 2: keep the cached daily count in step, so
         # sent_today() never needs to re-scan the log.
         ck = (today, key)
         if ck in self._today_cache:
-            self._today_cache[ck] = int(self._today_cache[ck]) + 1
+            self._today_cache[ck] = int(self._today_cache[ck]) + count
     def sent_today(self, server):
         # server may be a dict (new callers) or an id string (legacy).
         if isinstance(server, dict):
@@ -1150,12 +1151,15 @@ def full_daily_capacity(servers, today=None):
 
 def preflight_checks(lst, tpl, servers, sendable, n_suppressed=0,
                      n_invalid=0, footer="", attachments=None,
-                     remaining_total=None):
-    """Advisory preflight checklist (v1.5 B). Returns [(level,
-    text)] with level 'error' (blocks), 'warn' or 'ok'. Heuristics
-    only — deliberately NO fake spam score."""
+                     remaining_total=None, subject_b="",
+                     reply_to="", cc=None, bcc=None):
+    """Advisory preflight checklist (v1.5 B, completed v1.6 M7).
+    Returns [(level, text)] with level 'error' (blocks), 'warn'
+    or 'ok'. Heuristics only — deliberately NO fake spam score."""
     checks = []
     enabled = [x for x in servers if x.get("active", True)]
+    cc, bcc = list(cc or []), list(bcc or [])
+    per_message = 1 + len(cc) + len(bcc)
     if not lst:
         checks.append(("error", "No contact list selected."))
     if not tpl:
@@ -1166,36 +1170,94 @@ def preflight_checks(lst, tpl, servers, sendable, n_suppressed=0,
         checks.append(("error", "No sendable contacts (all suppressed, "
                                 "invalid or duplicate)."))
     if sendable:
-        checks.append(("ok", f"{len(sendable)} sendable recipient(s); "
-                             f"{n_suppressed} suppressed, "
-                             f"{n_invalid} invalid skipped."))
+        checks.append(("ok", f"{len(sendable)} sendable message(s) "
+                             f"({len(sendable) * per_message} recipients "
+                             f"counting CC/BCC); {n_suppressed} "
+                             f"suppressed, {n_invalid} invalid skipped."))
     if remaining_total is not None and sendable \
-            and remaining_total < len(sendable):
+            and remaining_total < len(sendable) * per_message:
         checks.append(("warn", f"Today's capped capacity "
                                f"({remaining_total}) is less than "
-                               f"{len(sendable)} recipients — the "
-                               "campaign will auto-pause at the cap."))
+                               f"{len(sendable) * per_message} recipients "
+                               "— the campaign will auto-pause at "
+                               "the cap."))
+    # From / Reply-To validity + alignment (M7/C).
+    for srv in enabled:
+        from_addr = str(srv.get("from_email") or
+                        srv.get("username") or "").strip()
+        if not EMAIL_RE.match(from_addr):
+            checks.append(("error",
+                           f"Server '{srv.get('name','')}' From "
+                           f"address {from_addr!r} is not valid."))
+            continue
+        from_domain = from_addr.rsplit("@", 1)[-1].lower()
+        user_domain = str(srv.get("username") or "").rsplit(
+            "@", 1)[-1].lower()
+        host = str(srv.get("host") or "").lower()
+        if user_domain != from_domain and \
+                not host.endswith(from_domain):
+            checks.append(("warn",
+                           f"From domain @{from_domain} differs from "
+                           f"server '{srv.get('name','')}' login/host "
+                           "— verify SPF/DKIM authorise this server "
+                           "for the From domain (DNS checklist)."))
+    effective_reply = str(reply_to or (tpl or {}).get("reply_to")
+                          or "").strip()
+    if effective_reply and not EMAIL_RE.match(effective_reply):
+        checks.append(("error",
+                       f"Reply-To {effective_reply!r} is not a "
+                       "valid email address."))
+    for label, addresses in (("CC", cc), ("BCC", bcc)):
+        for addr in addresses:
+            if not EMAIL_RE.match(str(addr)):
+                checks.append(("error",
+                               f"{label} address {addr!r} is invalid."))
+    if per_message > 1:
+        limits = []
+        for srv in enabled:
+            prov = next((x for x in PROVIDERS
+                         if x["name"] == srv.get("provider")), None)
+            if prov and prov.get("per_message"):
+                limits.append(prov["per_message"])
+        if limits and per_message > min(limits):
+            checks.append(("error",
+                           f"{per_message} recipients per message "
+                           f"exceeds a provider per-message limit "
+                           f"of {min(limits)}."))
     if tpl:
-        sample = sendable[0] if sendable else dict(
-            email="sample@example.com", name="Sample")
-        unknown = sorted(set(find_unknown_placeholders(
-            tpl.get("subject", ""), sample)) | set(
-            find_unknown_placeholders(tpl.get("body", ""), sample)))
+        # Placeholder scan across ALL sendable contacts (M7).
+        contacts = sendable or [dict(email="sample@example.com",
+                                     name="Sample")]
+        unknown, fallback = scan_placeholders(
+            [tpl.get("subject", ""), tpl.get("body", ""),
+             subject_b or "", footer or ""], contacts)
         if unknown:
             checks.append(("warn", "Unknown placeholders left as-is: "
-                           + ", ".join("{" + u + "}" for u in unknown)))
-        subject = tpl.get("subject", "")
-        if not subject.strip():
-            checks.append(("warn", "Subject is empty."))
-        if len(subject) > 78:
-            checks.append(("warn", f"Subject is long ({len(subject)} "
-                                   "chars; many inboxes truncate ~60)."))
-        letters = [c for c in subject if c.isalpha()]
-        if letters and sum(c.isupper() for c in letters) / len(letters) > 0.7 \
-                and len(letters) > 8:
-            checks.append(("warn", "Subject is mostly CAPITAL LETTERS."))
-        if subject.count("!") >= 3:
-            checks.append(("warn", "Subject has many exclamation marks."))
+                           + ", ".join(
+                               "{%s} for %d contact(s)" % (k, v)
+                               for k, v in sorted(unknown.items()))))
+        if fallback:
+            checks.append(("ok", "Fallback will fire: " + ", ".join(
+                "{%s:...} for %d contact(s)" % (k, v)
+                for k, v in sorted(fallback.items()))))
+        for label, subject in (("Subject", tpl.get("subject", "")),
+                               ("Subject B", subject_b or "")):
+            if label == "Subject B" and not subject.strip():
+                continue
+            if not subject.strip():
+                checks.append(("warn", f"{label} is empty."))
+            if len(subject) > 78:
+                checks.append(("warn", f"{label} is long "
+                                       f"({len(subject)} chars; many "
+                                       "inboxes truncate ~60)."))
+            letters = [c for c in subject if c.isalpha()]
+            if letters and sum(c.isupper() for c in letters) \
+                    / len(letters) > 0.7 and len(letters) > 8:
+                checks.append(("warn",
+                               f"{label} is mostly CAPITAL LETTERS."))
+            if subject.count("!") >= 3:
+                checks.append(("warn",
+                               f"{label} has many exclamation marks."))
         body = tpl.get("body", "")
         links = len(re.findall(r"https?://", body))
         if links > 10:
@@ -1214,8 +1276,22 @@ def preflight_checks(lst, tpl, servers, sendable, n_suppressed=0,
                                "automatically."))
     else:
         checks.append(("ok", "Footer/postal block will be appended."))
+        if len(footer.strip()) < 20 or not any(
+                ch.isdigit() for ch in footer):
+            checks.append(("warn", "Footer looks short / has no "
+                                   "postal-address number — check it "
+                                   "contains a real physical address."))
+        if "unsubscribe" not in footer.lower():
+            checks.append(("warn", "Footer has no visible unsubscribe "
+                                   "wording (the List-Unsubscribe "
+                                   "header is added, but visible "
+                                   "wording helps recipients)."))
+    attach_list = list(attachments or [])
+    if len(attach_list) != len(set(attach_list)):
+        checks.append(("warn", "Duplicate attachment paths were "
+                               "de-duplicated (attached once)."))
     total_attach = 0
-    for path in dict.fromkeys(attachments or []):
+    for path in dict.fromkeys(attach_list):
         try:
             size = os.path.getsize(path)
             total_attach += size
@@ -1225,11 +1301,16 @@ def preflight_checks(lst, tpl, servers, sendable, n_suppressed=0,
                                f"{os.path.basename(path)}"))
         except OSError:
             checks.append(("error", f"Attachment missing: {path}"))
-    if total_attach > 20 * 1024 * 1024:
-        checks.append(("error", "Attachments total over 20 MB — refused."))
-    elif total_attach > 5 * 1024 * 1024:
-        checks.append(("warn", "Attachments total over 5 MB — many "
-                               "providers reject or clip large mail."))
+    encoded = int(total_attach * 1.37)  # base64/MIME overhead (M7)
+    if encoded > 20 * 1024 * 1024:
+        checks.append(("error",
+                       f"Attachments encode to ~{encoded // 1048576} "
+                       "MB (over 20 MB) — refused."))
+    elif encoded > 5 * 1024 * 1024:
+        checks.append(("warn",
+                       f"Attachments encode to ~{encoded // 1048576} "
+                       "MB — many providers reject or clip large "
+                       "mail."))
     if sendable:
         domains = {}
         for c in sendable:
@@ -1240,6 +1321,27 @@ def preflight_checks(lst, tpl, servers, sendable, n_suppressed=0,
             checks.append(("warn", f"{top_n} recipients share "
                                    f"@{top_domain} — consider a "
                                    "per-domain delay."))
+        missing_consent = sum(
+            1 for c in sendable
+            if not str(c.get("consent_source", "")).strip()
+            or not str(c.get("consent_date", "")).strip())
+        if missing_consent:
+            checks.append(("warn",
+                           f"{missing_consent} contact(s) have no "
+                           "consent source/date recorded — record "
+                           "how/when they agreed to hear from you."))
+        bad_dates = 0
+        for c in sendable:
+            value = str(c.get("consent_date", "")).strip()
+            if value:
+                try:
+                    date.fromisoformat(value)
+                except ValueError:
+                    bad_dates += 1
+        if bad_dates:
+            checks.append(("warn",
+                           f"{bad_dates} consent date(s) are not "
+                           "YYYY-MM-DD."))
     checks.append(("ok", "No tracking pixels or open/click tracking "
                          "are used (by design)."))
     return checks
@@ -1728,27 +1830,43 @@ def dedupe_servers(servers, counter_key):
     return out
 
 def capacity_plan(need, remaining_today, full_daily_cap, delay=0,
-                  per_minute_total=None, batch_size=0, batch_pause=0):
-    """Honest capacity maths (T15). Returns (days, eta_minutes):
-    days counts today plus full-cap days for the overflow, ETA uses
-    the slowest of delay / aggregate per-minute rate, plus batch
-    pauses. days is None when there is no capped capacity at all."""
+                  per_minute_total=None, batch_size=0, batch_pause=0,
+                  domain_delay=0, max_domain_share=0,
+                  window_minutes=None, attachment_bytes=0,
+                  recipients_per_message=1):
+    """Honest capacity maths (T15, v1.6 M6). need = messages;
+    caps count RECIPIENTS (CC/BCC included). per_minute_total is
+    the effective SERIAL rate (the worker sends one message at a
+    time, so per-server rates are not summed). ETA also reflects
+    per-domain delay (weighted by the largest domain's share),
+    encoded attachment size (~1s per encoded MB), batch pauses
+    and the send window. Returns (days, eta_minutes)."""
     need = max(0, int(need))
     if need == 0:
         return 0, 0.0
-    if remaining_today is not None and need <= remaining_today:
+    recipient_need = need * max(1, int(recipients_per_message or 1))
+    if remaining_today is not None and recipient_need <= remaining_today:
         days = 1
     elif full_daily_cap:
-        overflow = need - max(0, int(remaining_today or 0))
+        overflow = recipient_need - max(0, int(remaining_today or 0))
         days = 1 + -(-overflow // int(full_daily_cap))
     else:
         days = None
     per_msg = max(0.0, float(delay or 0))
     if per_minute_total:
         per_msg = max(per_msg, 60.0 / float(per_minute_total))
+    if domain_delay and max_domain_share:
+        per_msg = max(per_msg, float(domain_delay)
+                      * float(max_domain_share))
+    if attachment_bytes:
+        per_msg += float(attachment_bytes) * 1.37 / (1024 * 1024)
     eta = need * per_msg / 60.0
     if batch_size and batch_pause:
         eta += ((need - 1) // int(batch_size)) * float(batch_pause) / 60.0
+    if window_minutes:
+        window_days = -(-int(eta * 60) // int(window_minutes * 60)) \
+            if eta > 0 else 1
+        days = max(days or 1, window_days)
     return days, eta
 
 def progress_key(name, list_name="", template_name=""):
@@ -1812,7 +1930,13 @@ def parse_contacts(raw):
                        name=low.get("name") or email.split("@")[0],
                        company=low.get("company", ""),
                        city=low.get("city", ""),
-                       country=low.get("country", ""))
+                       country=low.get("country", ""),
+                       consent_source=(low.get("consent_source")
+                                       or low.get("consent source")
+                                       or low.get("consent") or ""),
+                       consent_date=(low.get("consent_date")
+                                     or low.get("consent date")
+                                     or ""))
         for k, v in low.items():
             if v:
                 contact[k] = v
@@ -1938,6 +2062,169 @@ def is_blocked_recipient(email, blacklist, suppression_meta,
         return True
     return False
 
+def parse_address_list(text, label="Address"):
+    """CC/BCC field: comma/semicolon separated, validated,
+    de-duplicated (v1.6 C). Raises ValueError on junk."""
+    out, seen = [], set()
+    for part in re.split(r"[,;]+", str(text or "")):
+        if not part.strip():
+            continue
+        addr = validate_email_address(part.strip(), label)
+        if addr.lower() not in seen:
+            seen.add(addr.lower()); out.append(addr)
+    return out
+
+def scan_placeholders(texts, contacts):
+    """Placeholder scan across ALL sendable contacts (v1.6 M7):
+    returns (unknown_counts, fallback_counts) — how many contacts
+    would see each {placeholder} left as-is, and how many would
+    trigger each {field:fallback}."""
+    fields = []
+    for text in texts or []:
+        expanded = text or ""
+        for _ in range(10):
+            new = re.sub(r"\{([^{}]*\|[^{}]*)\}",
+                         lambda m: m.group(1).replace("|", " "),
+                         expanded)
+            if new == expanded:
+                break
+            expanded = new
+        fields += [(m.group(1).lower(), m.group(2)) for m in
+                   re.finditer(r"\{([a-zA-Z0-9_]+)(?::([^{}]*))?\}",
+                               expanded)]
+    unknown, fallback = {}, {}
+    for contact in contacts or []:
+        lookup = {str(k).lower(): str(v or "")
+                  for k, v in (contact or {}).items()}
+        seen_unknown, seen_fallback = set(), set()
+        for key, fb in fields:
+            if fb is None and key not in lookup:
+                seen_unknown.add(key)
+            elif fb is not None and not lookup.get(key):
+                seen_fallback.add(key)
+        for key in seen_unknown:
+            unknown[key] = unknown.get(key, 0) + 1
+        for key in seen_fallback:
+            fallback[key] = fallback.get(key, 0) + 1
+    return unknown, fallback
+
+_SPF_INCLUDES = {
+    "Gmail (free)": "_spf.google.com",
+    "Google Workspace": "_spf.google.com",
+    "Google Workspace (trial)": "_spf.google.com",
+    "Outlook.com": "spf.protection.outlook.com",
+    "Microsoft 365 / Outlook": "spf.protection.outlook.com",
+    "Amazon SES (sandbox)": "amazonses.com",
+    "Amazon SES (production)": "amazonses.com",
+    "SendGrid (free trial)": "sendgrid.net",
+    "SendGrid": "sendgrid.net",
+    "Mailgun (free)": "mailgun.org",
+    "Mailgun": "mailgun.org",
+    "SMTP2GO (free)": "spf.smtp2go.com",
+    "Zoho Mail": "zohomail.com",
+    "Yahoo Mail": "_spf.mail.yahoo.com",
+}
+
+def dns_checklist(domain, provider_name="", server_host=""):
+    """Guided SPF/DKIM/DMARC checklist (v1.6 C): generates the
+    exact records to verify for the From domain. NO DNS lookup
+    or network code — you check/publish these at your DNS host."""
+    domain = str(domain or "").strip().lower() or "your-domain.example"
+    include = _SPF_INCLUDES.get(provider_name)
+    spf = (f"v=spf1 include:{include} -all" if include else
+           "v=spf1 include:YOUR-PROVIDER-SPF-INCLUDE -all")
+    lines = [
+        f"Deliverability DNS checklist for {domain}",
+        "(MailForge does not look up DNS — verify/publish these",
+        "records at your DNS host, then allow time to propagate.)",
+        "",
+        "1. SPF — authorises your provider to send for the domain.",
+        f"   Host: {domain}   Type: TXT",
+        f"   Value: {spf}",
+        "   One SPF record only; merge includes if you use several",
+        "   senders. End with -all (hard fail) once confident.",
+        "",
+        "2. DKIM — cryptographic signature; your provider generates",
+        "   the key and selector in its admin console.",
+        f"   Host: <selector>._domainkey.{domain}   Type: TXT or CNAME",
+        "   Value: exactly what your provider shows (never invent it).",
+        "   Enable DKIM signing in the provider after publishing.",
+        "",
+        "3. DMARC — policy + reporting, aligned with SPF/DKIM.",
+        f"   Host: _dmarc.{domain}   Type: TXT",
+        f"   Value: v=DMARC1; p=none; rua=mailto:dmarc@{domain}",
+        "   Start p=none, read reports, then tighten to",
+        "   p=quarantine and finally p=reject.",
+        "",
+        "4. Alignment: the From domain should match the domain",
+        "   SPF/DKIM authenticate. Sending as one domain through",
+        "   another domain's server is a common spam-folder cause.",
+    ]
+    if server_host:
+        lines.append(f"   Current server host: {server_host}")
+    lines += [
+        "",
+        "Provider documentation (open in your browser):",
+        "  Google Workspace: support.google.com/a/answer/33786",
+        "  Microsoft 365: learn.microsoft.com/microsoft-365/security/"
+        "office-365-security/email-authentication-about",
+        "  Amazon SES: docs.aws.amazon.com/ses/latest/dg/"
+        "send-email-authentication.html",
+        "  SendGrid: docs.sendgrid.com/ui/account-and-settings/"
+        "how-to-set-up-domain-authentication",
+        "  Mailgun: documentation.mailgun.com/docs/mailgun/"
+        "user-manual/sending-messages/",
+    ]
+    return "\n".join(lines)
+
+def dry_run_summary(sendable, n_suppressed, n_invalid, options=None,
+                    remaining_total=None):
+    """Dry-run simulation (v1.6 C): counts only — no SMTP
+    connection, no cap use, no progress marking."""
+    options = options or {}
+    cc = options.get("cc") or []
+    bcc = options.get("bcc") or []
+    per_message = 1 + len(cc) + len(bcc)
+    recipients = len(sendable) * per_message
+    domains = {}
+    for c in sendable:
+        d = str(c.get("email", "")).rsplit("@", 1)[-1].lower()
+        domains[d] = domains.get(d, 0) + 1
+    variant_a = variant_b = 0
+    if options.get("ab_enabled") and options.get("subject_b"):
+        for c in sendable:
+            if ab_variant(c.get("email", ""),
+                          options.get("campaign_id") or
+                          options.get("campaign_name", "")) == "A":
+                variant_a += 1
+            else:
+                variant_b += 1
+    lines = [
+        "DRY RUN — nothing was sent, no SMTP connection was made,",
+        "no cap was used and no resume progress was marked.",
+        "",
+        f"Sendable messages: {len(sendable)}",
+        f"Recipients counting CC/BCC: {recipients} "
+        f"({per_message} per message)",
+        f"Suppressed skipped: {n_suppressed}",
+        f"Invalid skipped: {n_invalid}",
+        f"Recipient domains: {len(domains)}"
+        + (f" (largest: {max(domains.values())} at one domain)"
+           if domains else ""),
+    ]
+    if variant_a or variant_b:
+        lines.append(f"A/B split: A={variant_a}, B={variant_b}")
+    if remaining_total is not None:
+        lines.append(
+            f"Capped capacity remaining today: {remaining_total} — "
+            + ("fits." if remaining_total >= recipients
+               else "does NOT fit; campaign would auto-pause."))
+    if options.get("attachments"):
+        lines.append("Attachments: " + ", ".join(
+            _clean_attachment_name(a)
+            for a in options["attachments"]))
+    return "\n".join(lines)
+
 def parse_seed_addresses(raw):
     """Seed addresses: validated + de-duplicated (v1.6 M3).
     Raises ValueError on the first invalid address."""
@@ -1984,7 +2271,7 @@ def record_server_health(server, ok, error=""):
         server["last_error"] = str(error or "")[:200]
 
 def build_message(server, contact, template, reply_to=None, footer="",
-                  attachments=None):
+                  attachments=None, cc=None, bcc=None):
     msg = EmailMessage()
     from_email = validate_email_address(
         server.get("from_email") or server.get("username", ""),
@@ -1997,6 +2284,11 @@ def build_message(server, contact, template, reply_to=None, footer="",
     from_name = header_safe(personalise(server.get("from_name", ""), contact)) or from_email
     msg["From"] = formataddr((from_name, from_email))
     msg["To"] = to_email
+    for header, addresses in (("Cc", cc), ("Bcc", bcc)):
+        cleaned = [validate_email_address(a, header)
+                   for a in (addresses or [])]
+        if cleaned:
+            msg[header] = ", ".join(cleaned)
     rt_raw = (reply_to or (template or {}).get("reply_to") or from_email or "").strip()
     if rt_raw:
         msg["Reply-To"] = validate_email_address(rt_raw, "Reply-To")
@@ -3374,7 +3666,9 @@ class App(tk.Tk if tk is not None else object):
         for row, (key, label) in enumerate([
                 ("name", "Name"), ("company", "Company"),
                 ("city", "City"), ("country", "Country"),
-                ("tags", "Tags (comma separated)")]):
+                ("tags", "Tags (comma separated)"),
+                ("consent_source", "Consent source (how they agreed)"),
+                ("consent_date", "Consent date (YYYY-MM-DD)")]):
             ttk.Label(dlg, text=label).grid(
                 row=row, column=0, sticky="w", padx=8, pady=3)
             entry = ttk.Entry(dlg, width=44)
@@ -3383,12 +3677,12 @@ class App(tk.Tk if tk is not None else object):
             entries[key] = entry
         ttk.Label(dlg, text=f"Email: {contact.get('email','')} "
                   "(change via remove + add)").grid(
-                      row=5, column=0, columnspan=2, padx=8, pady=4)
+                      row=7, column=0, columnspan=2, padx=8, pady=4)
         def save():
             for key, entry in entries.items():
                 contact[key] = entry.get().strip()
             self.store.save(); dlg.destroy(); self.refresh_all()
-        bar = ttk.Frame(dlg); bar.grid(row=6, column=0, columnspan=2, pady=8)
+        bar = ttk.Frame(dlg); bar.grid(row=8, column=0, columnspan=2, pady=8)
         ttk.Button(bar, text="Save", style="Primary.TButton",
                    command=save).pack(side="left")
         ttk.Button(bar, text="Cancel", command=dlg.destroy).pack(
@@ -3459,7 +3753,8 @@ class App(tk.Tk if tk is not None else object):
             initialfile=f"{lst['name']}.csv")
         if not path:
             return
-        fields = ["email", "name", "company", "city", "country", "tags"]
+        fields = ["email", "name", "company", "city", "country", "tags",
+                  "consent_source", "consent_date"]
         with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f); w.writerow(fields)
             for c in lst["contacts"]:
@@ -3982,6 +4277,9 @@ class App(tk.Tk if tk is not None else object):
                    command=self._show_preflight).pack(side="left", padx=6)
         ttk.Button(bar, text="Seed test…",
                    command=self._seed_test).pack(side="left")
+        ttk.Button(bar, text="DNS checklist",
+                   command=self._show_dns_checklist).pack(
+                       side="left", padx=6)
         ttk.Button(bar, text="Save",
                    command=self._save_campaign).pack(side="left", padx=6)
         start_btn = ttk.Button(bar, text="START SENDING",
@@ -4123,11 +4421,24 @@ class App(tk.Tk if tk is not None else object):
         ttk.Label(window_frame, text="  (HH:MM, blank = any time)",
                   style="Muted.TLabel").pack(side="left")
         field(row, "Send window:", window_frame, sticky="w"); row += 1
+        self.camp_cc = field(
+            row, "CC (comma separated, counts toward caps):",
+            ttk.Entry(form)); row += 1
+        self.camp_bcc = field(
+            row, "BCC (comma separated, counts toward caps):",
+            ttk.Entry(form)); row += 1
         self.camp_auto_resume_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(
             form, text="Auto-resume when capacity returns after a "
             "cap-out (app + PC must stay on)",
             variable=self.camp_auto_resume_var).grid(
+                row=row, column=0, columnspan=2, sticky="w", pady=3)
+        row += 1
+        self.camp_dry_run_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            form, text="Dry run (simulate only — no SMTP connection, "
+            "no cap use, no progress marking)",
+            variable=self.camp_dry_run_var).grid(
                 row=row, column=0, columnspan=2, sticky="w", pady=3)
         row += 1
         self._wrap_label(
@@ -4161,6 +4472,12 @@ class App(tk.Tk if tk is not None else object):
             domain_delay = parse_float_field(
                 self.camp_domain_delay.get(), "Per-domain delay",
                 allow_blank=True, minimum=0, maximum=86400) or 0.0
+            cc = parse_address_list(
+                self.camp_cc.get() if self.__dict__.get("camp_cc")
+                is not None else "", "CC")
+            bcc = parse_address_list(
+                self.camp_bcc.get() if self.__dict__.get("camp_bcc")
+                is not None else "", "BCC")
         except ValueError as e:
             self._last_input_error = str(e)
             if not quiet:
@@ -4170,6 +4487,11 @@ class App(tk.Tk if tk is not None else object):
             campaign_name=self.camp_name.get().strip(),
             footer=self.camp_footer.get().strip(),
             domain_delay=domain_delay,
+            cc=cc, bcc=bcc,
+            cc_text=", ".join(cc), bcc_text=", ".join(bcc),
+            dry_run=bool(self.camp_dry_run_var.get())
+            if self.__dict__.get("camp_dry_run_var") is not None
+            else False,
             auto_suppress=bool(self.camp_auto_suppress_var.get()))
         options.update(self._extra_campaign_options())
         return options
@@ -4203,6 +4525,15 @@ class App(tk.Tk if tk is not None else object):
         self.camp_window_end.delete(0, "end")
         self.camp_window_end.insert(0, camp.get("window_end", ""))
         self.camp_auto_resume_var.set(bool(camp.get("auto_resume")))
+        for attr, key in (("camp_cc", "cc"), ("camp_bcc", "bcc")):
+            widget = self.__dict__.get(attr)
+            if widget is not None:
+                widget.delete(0, "end")
+                value = camp.get(key, "")
+                widget.insert(0, ", ".join(value)
+                              if isinstance(value, list) else value)
+        if self.__dict__.get("camp_dry_run_var") is not None:
+            self.camp_dry_run_var.set(bool(camp.get("dry_run")))
 
     def _preflight(self, quiet=False):
         lst, tpl, _delay = self._campaign_inputs()
@@ -4221,7 +4552,12 @@ class App(tk.Tk if tk is not None else object):
             lst, tpl, self.store.data["servers"], sendable,
             n_black, n_invalid, footer=options.get("footer", ""),
             attachments=options.get("attachments") or [],
-            remaining_total=remaining)
+            remaining_total=remaining,
+            subject_b=options.get("subject_b", "")
+            if options.get("ab_enabled") else "",
+            reply_to=self.camp_reply.get().strip()
+            if self.__dict__.get("camp_reply") is not None else "",
+            cc=options.get("cc") or [], bcc=options.get("bcc") or [])
 
     def _show_preflight(self):
         checks = self._preflight()
@@ -4241,6 +4577,27 @@ class App(tk.Tk if tk is not None else object):
             f"{icons.get(level, level)} {text}"
             for level, text in checks))
         body.config(state="disabled")
+        ttk.Button(dlg, text="Close", style="Primary.TButton",
+                   command=dlg.destroy).pack(pady=6)
+        self._setup_dialog(dlg)
+
+    def _show_dns_checklist(self):
+        """Guided SPF/DKIM/DMARC checklist (v1.6 C). Generates
+        records to verify; performs NO DNS lookup."""
+        servers = [x for x in self.store.data["servers"]
+                   if x.get("active", True)]
+        server = servers[0] if servers else {}
+        from_addr = str(server.get("from_email") or
+                        server.get("username") or "")
+        domain = from_addr.rsplit("@", 1)[-1] if "@" in from_addr else ""
+        text = dns_checklist(domain, server.get("provider", ""),
+                             server.get("host", ""))
+        dlg = tk.Toplevel(self); dlg.title("DNS checklist")
+        dlg.configure(background=self._palette["bg"])
+        body = tk.Text(dlg, width=80, height=30, wrap="word")
+        body.pack(fill="both", expand=True, padx=8, pady=8)
+        self._register_text(body)
+        body.insert("1.0", text)
         ttk.Button(dlg, text="Close", style="Primary.TButton",
                    command=dlg.destroy).pack(pady=6)
         self._setup_dialog(dlg)
@@ -4353,13 +4710,47 @@ class App(tk.Tk if tk is not None else object):
         uncapped = any(r is None for r in caps)
         blocked = cap == 0 and not uncapped and bool(caps)
         full_cap = full_daily_capacity(_servers)  # warm-up aware (M5)
-        pm_total = sum(int(s["per_minute"]) for s in _servers
-                       if s.get("per_minute")) or None
-        days, eta_min = capacity_plan(need, cap, full_cap, delay,
-                                      pm_total, _bs, _bp)
-        _sample = sendable[0] if sendable else dict(email="sample@example.com", name="Sample")
-        _unk = sorted(set(find_unknown_placeholders((tpl or {}).get("subject", ""), _sample)) |
-                      set(find_unknown_placeholders((tpl or {}).get("body", ""), _sample)))
+        # Serial worker: effective rate is the fastest single
+        # server's per-minute cap, never the sum (v1.6 M6).
+        pm_total = max([int(s["per_minute"]) for s in _servers
+                        if s.get("per_minute")] or [0]) or None
+        options = self._campaign_options() or {}
+        _domains = {}
+        for _c in sendable:
+            _d = str(_c.get("email", "")).rsplit("@", 1)[-1].lower()
+            _domains[_d] = _domains.get(_d, 0) + 1
+        _share = (max(_domains.values()) / need) if need and _domains else 0
+        _window_minutes = None
+        _ws, _we = options.get("window_start", ""), options.get(
+            "window_end", "")
+        if _ws and _we:
+            try:
+                def _mins(v):
+                    _h, _m = str(v).split(":")
+                    return int(_h) * 60 + int(_m)
+                _window_minutes = (_mins(_we) - _mins(_ws)) % (24 * 60) \
+                    or None
+            except Exception:
+                _window_minutes = None
+        _attach_bytes = 0
+        for _path in dict.fromkeys(options.get("attachments") or []):
+            try:
+                _attach_bytes += os.path.getsize(_path)
+            except OSError:
+                pass
+        _rpm = 1 + len(options.get("cc") or []) + len(
+            options.get("bcc") or [])
+        days, eta_min = capacity_plan(
+            need, cap, full_cap, delay, pm_total, _bs, _bp,
+            domain_delay=options.get("domain_delay", 0),
+            max_domain_share=_share, window_minutes=_window_minutes,
+            attachment_bytes=_attach_bytes, recipients_per_message=_rpm)
+        _unk_map, _fb_map = scan_placeholders(
+            [(tpl or {}).get("subject", ""), (tpl or {}).get("body", ""),
+             options.get("subject_b", "") if options.get(
+                 "ab_enabled") else ""],
+            sendable or [dict(email="sample@example.com", name="Sample")])
+        _unk = sorted(_unk_map)
         msg = (f"Recipients in list: {len(lst.get('contacts', []))}  "
                f"Sendable: {need}  Skipped: {n_black} blacklisted, "
                f"{n_invalid} invalid\nRemaining capacity today "
@@ -4374,7 +4765,7 @@ class App(tk.Tk if tk is not None else object):
             msg += "\n\nNothing sendable in this list."
         elif blocked:
             msg += "\n\nBLOCKED: all capped servers are at 0 today."
-        elif cap >= need:
+        elif cap >= need * _rpm:
             msg += (f"\n\nThis campaign FITS within today's capacity. "
                     f"Estimated sending time: ~{eta_min:.0f} min "
                     f"(delay, rate caps and batch pauses included).")
@@ -4422,7 +4813,10 @@ class App(tk.Tk if tk is not None else object):
             delay=delay, batch_size=_bs, batch_pause=_bp,
             reply_to=self.camp_reply.get().strip())
         camp.update({k: v for k, v in options.items()
-                     if k != "campaign_name"})
+                     if k not in ("campaign_name", "cc", "bcc",
+                                  "cc_text", "bcc_text")})
+        camp["cc"] = options.get("cc_text", "")
+        camp["bcc"] = options.get("bcc_text", "")
         self.store.data["campaigns"] = [
             c for c in self.store.data["campaigns"] if c["name"] != name]
         self.store.data["campaigns"].append(camp)
@@ -4519,12 +4913,13 @@ class App(tk.Tk if tk is not None else object):
             time.sleep(min(0.2, end - time.time()))
 
     def _log(self, server, email, subject, status, error, campaign="",
-             campaign_id="", template="", template_id="", variant=""):
+             campaign_id="", template="", template_id="", variant="",
+             recipient_count=1):
         # Group 2: batch saves — append in memory, flush to disk
         # every 20 log rows (or on campaign end / stop), instead of
         # rewriting the whole mailforge_data.json on every email.
         if status == "sent" and server:
-            self.store.record_sent(server)
+            self.store.record_sent(server, count=recipient_count)
         self.store.data["log"].append(dict(
             time=datetime.now().isoformat(timespec="seconds"),
             server_id=server["id"] if server else "",
@@ -4656,6 +5051,26 @@ class App(tk.Tk if tk is not None else object):
                 + "\n".join("⚠ " + t for t in warnings)
                 + "\n\nSend anyway?"):
             return False
+        if options.get("dry_run"):
+            sendable, n_black, n_invalid = self._sendable_contacts(lst)
+            servers_deduped = dedupe_servers(
+                servers, self.store._counter_key)
+            caps = [self.store.remaining(x) for x in servers_deduped]
+            remaining = (None if any(c is None for c in caps)
+                         else sum(caps))
+            options["campaign_name"] = camp_name
+            saved = next((c for c in self.store.data["campaigns"]
+                          if c["name"] == camp_name), None)
+            options["campaign_id"] = saved.get("id", "") if saved else ""
+            summary = dry_run_summary(sendable, n_black, n_invalid,
+                                      options, remaining)
+            if auto:
+                self._set_schedule_notice(
+                    f"Dry run for '{camp_name}':\n" + summary)
+                return False  # schedule kept; retry throttled (H3)
+            self._say(summary)
+            messagebox.showinfo(APP_NAME, summary)
+            return True
         # --- resume decision (still no mutation until chosen) ---
         key = progress_key(camp_name, lst["name"], tpl["name"])
         prog = self._progress(key)
@@ -4869,7 +5284,9 @@ class App(tk.Tk if tk is not None else object):
                         stop_check=lambda: self.send_state["stop"],
                         reply_to=reply_to,
                         footer=options.get("footer", ""),
-                        attachments=options.get("attachments") or [])
+                        attachments=options.get("attachments") or [],
+                        cc=options.get("cc") or [],
+                        bcc=options.get("bcc") or [])
                     if ok:
                         server_failures[server["id"]] = 0
                         record_server_health(server, True, "")
@@ -4938,6 +5355,9 @@ class App(tk.Tk if tk is not None else object):
                     self._log(server, email,
                               personalise(eff_tpl.get("subject", ""), contact),
                               "sent", "",
+                              recipient_count=1 + len(
+                                  options.get("cc") or []) + len(
+                                  options.get("bcc") or []),
                               **self._log_meta(options, tpl, variant))
                     self.after(0, lambda e=email, s=server: self._say(
                         f"Sent -> {e}  via {s.get('name','')}"))
@@ -5100,8 +5520,10 @@ class App(tk.Tk if tk is not None else object):
                 anchor="w", fill="x", pady=8)
         self._wrap_label(parent, (
             "Privacy by design: no tracking pixels, no open/click "
-            "tracking, no IMAP or DNS lookups. Analytics summarise "
-            "only your local send log."), style="Muted.TLabel").pack(
+            "tracking, no IMAP, and no DNS lookups (the DNS "
+            "checklist only generates records for you to verify). "
+            "Analytics summarise only your local send log."),
+            style="Muted.TLabel").pack(
                 anchor="w", fill="x")
 
     def _export_workspace(self):
