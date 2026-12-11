@@ -57,6 +57,9 @@ higher quota for you, override the cap per-server in the editor.
 """
 import base64
 import copy
+import hashlib
+import math
+import mimetypes
 import csv
 import html as _html
 import json
@@ -65,9 +68,9 @@ import random
 import re
 import smtplib
 import ssl
-import sys
 import threading
 import time
+import uuid
 from datetime import date, datetime
 from email.message import EmailMessage
 from email.utils import formataddr
@@ -156,7 +159,12 @@ def resolve_password(server):
     pw = server.get("password", "") or ""
     if str(pw).startswith("DPAPI:"):
         dec = dpapi_decrypt(pw)
-        return dec if dec is not None else ""
+        if dec is None:
+            raise ValueError(
+                "Stored password is DPAPI-encrypted and cannot be "
+                "decrypted on this PC/user. Re-enter the password "
+                "for this server (the stored value was not changed).")
+        return dec
     return pw
 
 def encrypt_password_for_storage(plain):
@@ -262,7 +270,7 @@ def find_unknown_placeholders(text, contact):
             break
         expanded = new
     known = {str(k).lower() for k in (contact or {}).keys()}
-    found = re.findall(r"\{([a-zA-Z0-9_]+)\}", expanded)
+    found = re.findall(r"\{([a-zA-Z0-9_]+)(?::[^{}]*)?\}", expanded)
     return sorted({f for f in found if f.lower() not in known})
 
 def personalise(text, contact, escape_html=False):
@@ -274,11 +282,16 @@ def personalise(text, contact, escape_html=False):
               for k, v in (contact or {}).items()}
     def repl(m):
         key = m.group(1).lower()
+        fallback = m.group(2)
         if key not in lookup:
-            return m.group(0)
-        value = lookup[key]
+            if fallback is None:
+                return m.group(0)
+            value = fallback
+        else:
+            value = lookup[key] or (fallback if fallback is not None else "")
         return _html.escape(value, quote=True) if escape_html else value
-    return re.sub(r"\{([a-zA-Z0-9_]+)\}", repl, spin(text or ""))
+    return re.sub(r"\{([a-zA-Z0-9_]+)(?::([^{}]*))?\}", repl,
+                  spin(text or ""))
 
 def html_to_text(markup):
     """Derive a readable plain-text part from an HTML body (T18)."""
@@ -295,6 +308,59 @@ def validate_email_address(value, label="Email address"):
     if not EMAIL_RE.match(addr):
         raise ValueError(f"{label} {addr!r} is not a valid email address.")
     return addr
+
+def parse_int_field(text, label, allow_blank=False, minimum=None,
+                    maximum=None):
+    """Strict numeric field parsing: a typo is an error, never a
+    silent 'no cap' (v1.5 A). Returns int or None (blank+allowed)."""
+    raw = str(text or "").strip()
+    if not raw:
+        if allow_blank:
+            return None
+        raise ValueError(f"{label} is required.")
+    try:
+        value = int(raw, 10)
+    except ValueError:
+        raise ValueError(f"{label} must be a whole number, got {raw!r}.")
+    if minimum is not None and value < minimum:
+        raise ValueError(f"{label} must be at least {minimum}.")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"{label} must be at most {maximum}.")
+    return value
+
+def parse_float_field(text, label, allow_blank=False, minimum=None,
+                      maximum=None):
+    raw = str(text or "").strip()
+    if not raw:
+        if allow_blank:
+            return None
+        raise ValueError(f"{label} is required.")
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"{label} must be a number, got {raw!r}.")
+    if not math.isfinite(value):
+        raise ValueError(f"{label} must be a finite number.")
+    if minimum is not None and value < minimum:
+        raise ValueError(f"{label} must be at least {minimum}.")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"{label} must be at most {maximum}.")
+    return value
+
+def unique_name(name, existing):
+    """Return name, or 'name (2)', 'name (3)'... not in existing
+    (case-insensitive). Duplicate names must never share identity."""
+    taken = {str(x).strip().lower() for x in existing}
+    base = str(name or "").strip() or "Untitled"
+    if base.lower() not in taken:
+        return base
+    n = 2
+    while f"{base} ({n})".lower() in taken:
+        n += 1
+    return f"{base} ({n})"
+
+def new_id(prefix=""):
+    return prefix + uuid.uuid4().hex
 
 # ------------------------------------------------------------------
 # Local storage
@@ -315,12 +381,43 @@ def empty_data():
                 # a visible per-campaign field (off by default), and
                 # format/blacklist validation runs on every send.
 
+def _finite_walk(value, path="data"):
+    if isinstance(value, float) and not math.isfinite(value):
+        return f"'{path}' must be a finite number"
+    if isinstance(value, dict):
+        for k, v in value.items():
+            err = _finite_walk(v, f"{path}.{k}")
+            if err:
+                return err
+    elif isinstance(value, list):
+        for i, v in enumerate(value):
+            err = _finite_walk(v, f"{path}[{i}]")
+            if err:
+                return err
+    return ""
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
 def validate_data(loaded):
-    """Validate/normalise a loaded data dict (T12). Returns
-    (normalised_data, error_string). error is '' when usable.
-    Unknown extra keys are kept for forward compatibility."""
+    """Deep-validate/normalise a loaded data dict (v1.5 A1: nested
+    junk must be rejected BEFORE the file is replaced, a future
+    schema is refused rather than silently downgraded, and
+    Infinity/NaN never survive). Returns (data, error); error ''
+    when usable. Unknown extra keys are kept (finite-checked)."""
     if not isinstance(loaded, dict):
         return None, "top level is not a JSON object"
+    loaded = copy.deepcopy(loaded)
+    err = _finite_walk(loaded)
+    if err:
+        return None, err
+    schema = loaded.get("schema_version", 1)
+    if not _is_int(schema) or schema < 1:
+        return None, "'schema_version' must be a positive whole number"
+    if schema > SCHEMA_VERSION:
+        return None, (f"data file schema v{schema} is newer than this "
+                      f"app supports (v{SCHEMA_VERSION}); update "
+                      "MailForge Pro instead of restoring it here")
     base = empty_data()
     for key in ("servers", "lists", "templates", "campaigns", "log"):
         value = loaded.get(key, [])
@@ -332,35 +429,124 @@ def validate_data(loaded):
     if not isinstance(blacklist, list) or not all(
             isinstance(x, str) for x in blacklist):
         return None, "'blacklist' must be a list of email addresses"
-    base["blacklist"] = blacklist
-    for key in ("daily_counts", "monthly_counts", "campaign_progress"):
+    base["blacklist"] = [x.strip().lower() for x in blacklist if x.strip()]
+    for key in ("daily_counts", "monthly_counts"):
         value = loaded.get(key) or {}
         if not isinstance(value, dict):
             return None, f"'{key}' must be an object"
+        for period, bucket in value.items():
+            if not isinstance(bucket, dict) or not all(
+                    _is_int(v) and v >= 0 for v in bucket.values()):
+                return None, f"'{key}.{period}' must map servers to counts"
         base[key] = value
+    progress = loaded.get("campaign_progress") or {}
+    if not isinstance(progress, dict):
+        return None, "'campaign_progress' must be an object"
+    for key, prog in progress.items():
+        if not isinstance(prog, dict):
+            return None, f"'campaign_progress.{key}' must be an object"
+        for field in ("sent_emails", "failed_emails"):
+            emails = prog.get(field, [])
+            if not isinstance(emails, list) or not all(
+                    isinstance(e, str) for e in emails):
+                return None, (f"'campaign_progress.{key}.{field}' "
+                              "must be a list of email addresses")
+            prog[field] = emails
+    base["campaign_progress"] = progress
     for key in ("settings", "onboarding"):
         value = loaded.get(key) or {}
         if not isinstance(value, dict):
             return None, f"'{key}' must be an object"
         base[key] = {**empty_data()[key], **value}
+    # settings numerics/booleans
+    delay = base["settings"].get("delay_seconds", 5)
+    if isinstance(delay, bool) or not isinstance(delay, (int, float)) \
+            or not math.isfinite(delay) or delay < 0:
+        return None, "'settings.delay_seconds' must be a finite number >= 0"
+    # servers
     for srv in base["servers"]:
+        for key in ("name", "host", "username", "password", "from_email",
+                    "from_name", "provider", "security"):
+            if srv.get(key) is not None and not isinstance(srv[key], str):
+                return None, f"server '{key}' must be text"
         for key in ("daily_limit", "per_minute", "monthly_limit", "port"):
             value = srv.get(key)
-            if value is not None and value != "":
-                try:
-                    srv[key] = int(value)
-                except (TypeError, ValueError):
-                    return None, f"server '{key}' must be a number"
+            if value is None or value == "":
+                srv[key] = None if key != "port" else 587
+                continue
+            if isinstance(value, str) and value.strip().isdigit():
+                value = int(value.strip())
+            if not _is_int(value) or value < 0:
+                return None, f"server '{key}' must be a whole number >= 0"
+            srv[key] = value
+        if not 1 <= srv["port"] <= 65535:
+            return None, "server 'port' must be between 1 and 65535"
         sec = str(srv.get("security") or "STARTTLS").strip().upper()
         if sec not in ("STARTTLS", "SSL", "NONE"):
             return None, f"server security {srv.get('security')!r} is not recognised"
         srv["security"] = "None" if sec == "NONE" else sec
+        for flag in ("active", "allow_plain_login"):
+            if flag in srv and not isinstance(srv[flag], bool):
+                return None, f"server '{flag}' must be true or false"
+    # lists + contacts
+    for lst in base["lists"]:
+        if not isinstance(lst.get("name", ""), str):
+            return None, "list 'name' must be text"
+        contacts = lst.get("contacts", [])
+        if not isinstance(contacts, list) or not all(
+                isinstance(c, dict) for c in contacts):
+            return None, f"list '{lst.get('name','')}' contacts must be objects"
+        for contact in contacts:
+            for k, v in contact.items():
+                if isinstance(v, (dict, list)):
+                    return None, f"contact field '{k}' must be plain text"
+                contact[k] = "" if v is None else str(v)
+            if not isinstance(contact.get("email", ""), str):
+                return None, "contact 'email' must be text"
+        lst["contacts"] = contacts
+    # templates / campaigns / log scalar fields
+    for tpl in base["templates"]:
+        for key in ("name", "subject", "body", "format", "reply_to"):
+            if tpl.get(key) is not None and not isinstance(tpl[key], str):
+                return None, f"template '{key}' must be text"
+    for camp in base["campaigns"]:
+        for key in ("name", "list", "template", "reply_to"):
+            if camp.get(key) is not None and not isinstance(camp[key], str):
+                return None, f"campaign '{key}' must be text"
+        for key in ("delay", "batch_pause"):
+            value = camp.get(key, 0)
+            if isinstance(value, bool) or not isinstance(
+                    value, (int, float)) or value < 0:
+                return None, f"campaign '{key}' must be a number >= 0"
+        if "batch_size" in camp and (not _is_int(camp["batch_size"])
+                                     or camp["batch_size"] < 0):
+            return None, "campaign 'batch_size' must be a whole number >= 0"
+    for row in base["log"]:
+        for k, v in row.items():
+            if isinstance(v, (dict, list)):
+                return None, f"log field '{k}' must be plain text"
+    # ids: assign UUIDs where missing/duplicated; names unique
+    for key, prefix in (("servers", "s"), ("templates", "t"),
+                        ("lists", "l"), ("campaigns", "c")):
+        seen_ids, seen_names = set(), []
+        for item in base[key]:
+            if not item.get("id") or item["id"] in seen_ids \
+                    or not isinstance(item["id"], str):
+                item["id"] = new_id(prefix)
+            seen_ids.add(item["id"])
+            name = str(item.get("name", "") or "").strip()
+            if name:
+                item["name"] = unique_name(name, seen_names)
+                seen_names.append(item["name"])
     theme = str(base["settings"].get("theme", "Light")).strip().lower()
     base["settings"]["theme"] = "Dark" if theme == "dark" else "Light"
     for key, value in loaded.items():
         base.setdefault(key, value)
     base["schema_version"] = SCHEMA_VERSION
     return base, ""
+
+def _reject_constant(value):
+    raise ValueError(f"non-finite number {value!r} is not allowed in data")
 
 def acquire_single_instance(lock_path=None):
     """Hold an OS file lock so two instances cannot clobber the
@@ -410,7 +596,7 @@ class Store:
             return
         try:
             with open(src_file, encoding="utf-8") as f:
-                loaded = json.load(f)
+                loaded = json.load(f, parse_constant=_reject_constant)
             _normalised, _err = validate_data(loaded)
             if _err:
                 raise ValueError(f"invalid data file: {_err}")
@@ -421,7 +607,7 @@ class Store:
             bak = src_file + ".bak"
             try:
                 with open(bak, encoding="utf-8") as f:
-                    loaded = json.load(f)
+                    loaded = json.load(f, parse_constant=_reject_constant)
                 _normalised, _err = validate_data(loaded)
                 if _err:
                     raise ValueError(f"invalid backup: {_err}")
@@ -478,7 +664,7 @@ class Store:
                             os.chmod(tmp, 0o600)
                         except Exception:
                             pass
-                    json.dump(snapshot, f, indent=1, ensure_ascii=False)
+                    json.dump(snapshot, f, indent=1, ensure_ascii=False, allow_nan=False)
                     f.flush()
                     os.fsync(f.fileno())
                 if os.path.exists(DATA_FILE):
@@ -519,6 +705,9 @@ class Store:
     def record_sent(self, server):
         if not server:
             return
+        with self._save_lock:
+            self._record_sent_locked(server)
+    def _record_sent_locked(self, server):
         today = date.today().isoformat()
         day = self.data.setdefault("daily_counts", {}).setdefault(today, {})
         key = self._counter_key(server)
@@ -558,23 +747,31 @@ class Store:
         self._today_cache[ck] = value
         return value
     def remaining(self, server):
+        # Monthly cap binds even when there is no daily cap, and an
+        # unreadable/zero cap blocks rather than uncapping (T8, A).
+        left = None
         cap = server.get("daily_limit")
-        if cap is None or cap == "":
-            return None  # no fixed cap set
-        try:
-            cap = int(cap)
-        except (TypeError, ValueError):
-            return 0  # unreadable cap: block rather than uncap (T8)
-        if cap <= 0:
-            return 0  # 0 means blocked, never unlimited (T8)
-        left = max(0, cap - self.sent_today(server))
+        if cap is not None and cap != "":
+            try:
+                cap = int(cap)
+            except (TypeError, ValueError):
+                return 0
+            if cap <= 0:
+                return 0
+            left = max(0, cap - self.sent_today(server))
         monthly = server.get("monthly_limit")
         if monthly is None and "smtp2go" in str(
                 server.get("provider", "")).lower():
             monthly = 1000  # SMTP2GO free tier (T23)
-        if monthly:
-            month_left = max(0, int(monthly) - self.sent_this_month(server))
-            left = min(left, month_left)
+        if monthly is not None and monthly != "":
+            try:
+                monthly = int(monthly)
+            except (TypeError, ValueError):
+                return 0
+            if monthly <= 0:
+                return 0
+            month_left = max(0, monthly - self.sent_this_month(server))
+            left = month_left if left is None else min(left, month_left)
         return left
     def sent_this_month(self, server):
         key = self._counter_key(server) if isinstance(server, dict) else str(server)
@@ -702,7 +899,7 @@ def _close_conn(conn):
         except Exception:
             pass
 
-def send_via_cached(server, contact, template, conns, reply_to=None):
+def send_via_cached(server, contact, template, conns, reply_to=None, **message_kwargs):
     """Group 2: reuse one SMTP connection per server per campaign.
     conns maps server id -> open connection. On failure the cached
     connection is closed and dropped, so the next attempt reconnects.
@@ -713,37 +910,76 @@ def send_via_cached(server, contact, template, conns, reply_to=None):
         conn = smtp_connect(server)
         conns[key] = conn
     try:
-        conn.send_message(build_message(server, contact, template, reply_to=reply_to))
+        conn.send_message(build_message(server, contact, template, reply_to=reply_to, **message_kwargs))
     except Exception:
         _close_conn(conn)
         conns.pop(key, None)
         raise
     return True, ""
 
-def send_with_retry(server, contact, template, conns, stop_check=None, max_attempts=3, reply_to=None):
-    """Group 3: retry transient failures 2-3x with backoff.
-    Returns (ok, friendly_error_or_"", attempts). Permanent (5xx)
-    failures fail immediately; transient ones sleep 2s then 5s
-    (interruptible via stop_check) before retrying."""
-    last_err = ""
+def send_with_retry(server, contact, template, conns, stop_check=None, max_attempts=3, reply_to=None, **message_kwargs):
+    """Retry transient failures; returns (ok, error, attempts)."""
+    ok, err, attempts, _exc = send_with_retry_ex(
+        server, contact, template, conns, stop_check=stop_check,
+        max_attempts=max_attempts, reply_to=reply_to, **message_kwargs)
+    return ok, err, attempts
+
+def is_server_level_error(err):
+    """Auth/connect failures implicate the server, not the
+    recipient (v1.5 B2 circuit breaker)."""
+    if isinstance(err, smtplib.SMTPAuthenticationError):
+        return True
+    if _smtp_code(err) in (421, 454, 530, 535, 538):
+        return True
+    return isinstance(err, (ConnectionRefusedError, TimeoutError,
+                            smtplib.SMTPServerDisconnected)) or \
+        type(err).__name__ in ("gaierror", "SMTPConnectError")
+
+def is_pre_send_error(err):
+    """Failures that certainly happened before any message was
+    accepted, so trying another server cannot duplicate mail."""
+    return isinstance(err, (smtplib.SMTPAuthenticationError,
+                            ConnectionRefusedError)) or \
+        _smtp_code(err) in (530, 535, 538) or \
+        type(err).__name__ in ("gaierror", "SMTPConnectError")
+
+def send_with_retry_ex(server, contact, template, conns,
+                       stop_check=None, max_attempts=3, reply_to=None,
+                       **message_kwargs):
+    """send_with_retry plus the final exception, for the circuit
+    breaker / suppression logic. Returns (ok, error, attempts, exc)."""
+    last_err, last_exc = "", None
     for attempt in range(1, max_attempts + 1):
         try:
-            send_via_cached(server, contact, template, conns, reply_to=reply_to)
-            return True, "", attempt
+            send_via_cached(server, contact, template, conns,
+                            reply_to=reply_to, **message_kwargs)
+            return True, "", attempt, None
         except Exception as e:
-            last_err = _friendly_error(e)
-            # T9: a stale cached connection dropped by the server is
-            # retried once on a fresh connection (send_via_cached has
-            # already dropped it), instead of failing that recipient.
-            if attempt >= max_attempts or not _is_transient_error(e):
-                return False, last_err, attempt
+            last_err, last_exc = _friendly_error(e), e
+            if attempt >= max_attempts or not _is_transient_error(e) \
+                    or (is_server_level_error(e)
+                        and not _is_disconnect_error(e)):
+                return False, last_err, attempt, e
             wait = 2.0 if attempt == 1 else 5.0
             end = time.time() + wait
             while time.time() < end:
                 if stop_check and stop_check():
-                    return False, last_err + " (stopped during retry wait)", attempt
+                    return (False, last_err + " (stopped during retry wait)",
+                            attempt, e)
                 time.sleep(0.2)
-    return False, last_err, max_attempts
+    return False, last_err, max_attempts, last_exc
+
+def dedupe_servers(servers, counter_key):
+    """Enabled servers with duplicate host+username counted once
+    (they share one cap counter)."""
+    seen, out = set(), []
+    for srv in servers:
+        if not srv.get("active", True):
+            continue
+        key = counter_key(srv)
+        if key not in seen:
+            seen.add(key); out.append(srv)
+    return out
 
 def capacity_plan(need, remaining_today, full_daily_cap, delay=0,
                   per_minute_total=None, batch_size=0, batch_pause=0):
@@ -848,7 +1084,102 @@ def csv_safe_cell(value):
         return "'" + text
     return text
 
-def build_message(server, contact, template, reply_to=None):
+def normalise_suppression_entry(value):
+    """Return a suppression entry (address or @domain) or ''."""
+    v = str(value or "").strip().lower().strip(",;")
+    if not v or v.startswith("#"):
+        return ""
+    if v.startswith("@"):
+        return v if "." in v[1:] and " " not in v else ""
+    if EMAIL_RE.match(v):
+        return v
+    if re.match(r"^[a-z0-9.-]+\.[a-z]{2,}$", v):
+        return "@" + v
+    return ""
+
+def add_suppression(data, entries, reason="", source="manual"):
+    """Add entries to blacklist + suppression metadata. Returns
+    count newly added. Existing entries keep their first reason."""
+    meta = data.setdefault("suppression", {})
+    added = 0
+    current = set(data.get("blacklist", []))
+    for raw in entries:
+        entry = normalise_suppression_entry(raw)
+        if not entry:
+            continue
+        if entry not in current:
+            current.add(entry); added += 1
+        meta.setdefault(entry, dict(
+            reason=reason, source=source,
+            added=date.today().isoformat()))
+    data["blacklist"] = sorted(current)
+    return added
+
+def parse_suppression_import(text):
+    """Parse suppression import: one entry per line, or CSV with
+    email/domain[,reason[,source]] columns. Returns list of
+    (entry, reason, source)."""
+    rows = []
+    for line in str(text or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = next(csv.reader([line]))
+        entry = normalise_suppression_entry(parts[0] if parts else "")
+        if not entry:
+            continue
+        reason = parts[1].strip() if len(parts) > 1 else ""
+        source = parts[2].strip() if len(parts) > 2 else "import"
+        if entry in ("email", "@email"):
+            continue
+        rows.append((entry, reason, source or "import"))
+    return rows
+
+def is_suppressed(email, entries):
+    """Suppression match: exact address, or a domain entry written
+    as '@example.com' or 'example.com' (v1.5 B)."""
+    addr = str(email or "").strip().lower()
+    if addr in entries:
+        return True
+    domain = addr.rsplit("@", 1)[-1] if "@" in addr else ""
+    return bool(domain) and (("@" + domain) in entries
+                             or domain in entries)
+
+def ab_variant(email, campaign_key=""):
+    """Deterministic A/B subject split: same contact + campaign
+    always gets the same variant, ~50/50 (v1.5 C)."""
+    digest = hashlib.sha256(
+        f"{campaign_key}|{str(email).strip().lower()}".encode()).digest()
+    return "A" if digest[0] % 2 == 0 else "B"
+
+def in_send_window(start, end, now=None):
+    """True when local time is inside HH:MM-HH:MM (wraps midnight).
+    Empty bounds mean no window."""
+    if not start or not end:
+        return True
+    try:
+        def minutes(v):
+            h, m = str(v).split(":"); return int(h) * 60 + int(m)
+        cur = (now or datetime.now()).hour * 60 + (now or datetime.now()).minute
+        lo, hi = minutes(start), minutes(end)
+    except Exception:
+        return True
+    return lo <= cur < hi if lo <= hi else (cur >= lo or cur < hi)
+
+def record_server_health(server, ok, error=""):
+    """Keep a small per-server health history (v1.5 B)."""
+    if not server:
+        return
+    hist = server.setdefault("health", [])
+    hist.append(dict(time=datetime.now().isoformat(timespec="seconds"),
+                     ok=bool(ok), error=str(error or "")[:200]))
+    del hist[:-50]
+    server["last_ok"] = bool(ok)
+    if not ok:
+        server["last_error"] = str(error or "")[:200]
+
+def build_message(server, contact, template, reply_to=None, footer="",
+                  attachments=None):
     msg = EmailMessage()
     from_email = validate_email_address(
         server.get("from_email") or server.get("username", ""),
@@ -866,15 +1197,29 @@ def build_message(server, contact, template, reply_to=None):
         msg["Reply-To"] = validate_email_address(rt_raw, "Reply-To")
     msg["List-Unsubscribe"] = f"<mailto:{from_email}>"
     msg["Subject"] = header_safe(personalise(template.get("subject", ""), contact))
+    footer_text = personalise(footer, contact) if footer else ""
     if (template.get("format") or "Plain text") == "HTML":
-        # T18: contact values escaped inside HTML; real text part.
         body_html = personalise(template.get("body", ""), contact,
                                 escape_html=True)
+        if footer_text:
+            body_html += ("<hr><p>" + _html.escape(footer_text)
+                          .replace("\n", "<br>") + "</p>")
         msg.set_content(html_to_text(body_html) or
                         "This message requires an HTML mail reader.")
         msg.add_alternative(body_html, subtype="html")
     else:
-        msg.set_content(personalise(template.get("body", ""), contact))
+        body = personalise(template.get("body", ""), contact)
+        if footer_text:
+            body = body.rstrip() + "\n\n--\n" + footer_text
+        msg.set_content(body)
+    for path in attachments or []:
+        ctype, _enc = mimetypes.guess_type(path)
+        maintype, subtype = (ctype.split("/", 1) if ctype
+                             else ("application", "octet-stream"))
+        with open(path, "rb") as fh:
+            msg.add_attachment(fh.read(), maintype=maintype,
+                               subtype=subtype,
+                               filename=os.path.basename(path))
     return msg
 
 def send_one(server, contact, template, reply_to=None):
@@ -920,10 +1265,24 @@ class App(tk.Tk if tk is not None else object):
         self.send_state = dict(running=False, paused=False, stop=False)
         self._pending_saves = 0
         self._last_flush = time.time()  # T4: flush at least every ~5s
+        self._progress_sets = {}  # O(1) resume marking (v1.5 B1)
+        self._pending_suppress = []
+        self._auto_resume_pending = False
         self._last_ui_refresh = 0.0
         self._build_ui()
         self.refresh_all()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.after(5000, self._periodic_flush)
+
+    def _periodic_flush(self):
+        # Time-based flush even between sends (v1.5 A): pending
+        # log/progress reaches disk within ~5s, not only every
+        # 20 rows or at campaign end.
+        try:
+            self._flush_save()
+            self.after(5000, self._periodic_flush)
+        except Exception:
+            pass
 
     def _on_close(self):
         # T4: never lose log/cap/progress by closing mid-campaign.
@@ -933,6 +1292,17 @@ class App(tk.Tk if tk is not None else object):
                     "close? Progress is saved, so you can resume later."):
                 return
             self.send_state["stop"] = True
+            # Wait for the worker so a send in flight is logged
+            # before close — otherwise resume could duplicate it.
+            thread = self.send_thread
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=20)
+            if thread is not None and thread.is_alive():
+                if not messagebox.askyesno(
+                        APP_NAME, "The sender is still finishing a "
+                        "message. Closing now could re-send it on "
+                        "resume. Close anyway?"):
+                    return
         self._flush_save(force=True)
         self.destroy()
 
@@ -1263,7 +1633,7 @@ class App(tk.Tk if tk is not None else object):
             return
         try:
             with open(path, encoding="utf-8") as f:
-                _loaded = json.load(f)
+                _loaded = json.load(f, parse_constant=_reject_constant)
             _normalised, _err = validate_data(_loaded)
             if _err:
                 raise ValueError(_err)
@@ -1283,8 +1653,12 @@ class App(tk.Tk if tk is not None else object):
             safety = DATA_FILE + f".before-restore-{stamp}"
             if os.path.exists(DATA_FILE):
                 shutil.copyfile(DATA_FILE, safety)
-            with open(DATA_FILE, "w", encoding="utf-8") as f:
-                json.dump(_normalised, f, indent=1, ensure_ascii=False)
+            _tmp = DATA_FILE + ".restore.tmp"
+            with open(_tmp, "w", encoding="utf-8") as f:
+                json.dump(_normalised, f, indent=1, ensure_ascii=False,
+                          allow_nan=False)
+                f.flush(); os.fsync(f.fileno())
+            os.replace(_tmp, DATA_FILE)  # atomic: never half-restored
             self.store = Store()
             self._apply_theme()
             self.refresh_all()
@@ -1554,9 +1928,14 @@ class App(tk.Tk if tk is not None else object):
                      if s["id"] == sel[0]), None)
 
     def _add_server(self):
+        if not self._guard_not_sending("add a server"):
+            return
         dlg = ServerDialog(self)
         if dlg.result:
-            dlg.result["id"] = f"s{int(time.time()*1000)}"
+            dlg.result["id"] = new_id("s")
+            dlg.result["name"] = unique_name(
+                dlg.result["name"],
+                [x.get("name", "") for x in self.store.data["servers"]])
             self.store.data["servers"].append(dlg.result)
             self.store.save(); self.refresh_all()
 
@@ -1568,6 +1947,10 @@ class App(tk.Tk if tk is not None else object):
             return
         dlg = ServerDialog(self, s)
         if dlg.result:
+            dlg.result["name"] = unique_name(
+                dlg.result["name"],
+                [x.get("name", "") for x in self.store.data["servers"]
+                 if x["id"] != s["id"]])
             old = dict(s)
             s.update(dlg.result)
             self.store.migrate_counter_key(old, s)  # T7
@@ -1583,6 +1966,8 @@ class App(tk.Tk if tk is not None else object):
             self.store.save(); self.refresh_all()
 
     def _test_server(self):
+        if not self._guard_not_sending("test a server"):
+            return
         s = self._selected_server()
         if not s:
             return
@@ -1595,17 +1980,32 @@ class App(tk.Tk if tk is not None else object):
                     APP_NAME, f"Connected and logged in to {s['host']} OK."))
             except Exception as e:
                 msg = _friendly_error(e)
-                self.after(0, lambda: messagebox.showerror(
+                self.after(0, lambda msg=msg, e=e: messagebox.showerror(
                     APP_NAME, f"Connection failed:\n{msg}\n\nDetails: {e}"))
         threading.Thread(target=work, daemon=True).start()
 
     def _test_email(self):
+        if not self._guard_not_sending("send a test email"):
+            return
         s = self._selected_server()
         if not s:
+            return
+        if not s.get("active", True):
+            messagebox.showinfo(APP_NAME, "That server is disabled.")
+            return
+        if self.store.remaining(s) == 0:
+            messagebox.showinfo(
+                APP_NAME, "That server has reached its cap for "
+                "today/month — a test email would exceed it, so "
+                "none was sent.")
             return
         to = simpledialog.askstring(APP_NAME, "Send test email to:")
         if not to:
             return
+        try:
+            to = validate_email_address(to, "Test recipient")
+        except ValueError as e:
+            messagebox.showerror(APP_NAME, str(e)); return
         tpl = dict(subject="Test email from MailForge Pro",
                    body="Hello {name},\n\nThis is a test email. "
                         "Your SMTP server is working.\n",
@@ -1621,7 +2021,7 @@ class App(tk.Tk if tk is not None else object):
                     APP_NAME, f"Test email sent to {to}."))
             except Exception as e:
                 msg = _friendly_error(e)
-                self.after(0, lambda: messagebox.showerror(
+                self.after(0, lambda msg=msg, e=e: messagebox.showerror(
                     APP_NAME, f"Send failed:\n{msg}\n\nDetails: {e}"))
         threading.Thread(target=work, daemon=True).start()
 
@@ -1707,11 +2107,15 @@ class App(tk.Tk if tk is not None else object):
         self.contact_info.config(text=shown)
 
     def _new_list(self):
+        if not self._guard_not_sending("create a list"):
+            return
         name = simpledialog.askstring(APP_NAME, "Name for the new list:")
         if name and name.strip():
+            name = unique_name(name.strip(), [x["name"] for x in
+                                              self.store.data["lists"]])
             self.store.data["lists"].append(
-                dict(name=name.strip(), contacts=[]))
-            self.store.save(); self.list_var.set(name.strip())
+                dict(id=new_id("l"), name=name, contacts=[]))
+            self.store.save(); self.list_var.set(name)
             self.refresh_all()
 
     def _delete_list(self):
@@ -1753,6 +2157,8 @@ class App(tk.Tk if tk is not None else object):
             + (f"\n{note}" if note else ""))
 
     def _add_contact(self):
+        if not self._guard_not_sending("add contacts"):
+            return
         lst = self._current_list()
         if not lst:
             return
@@ -1934,9 +2340,14 @@ class App(tk.Tk if tk is not None else object):
                      if sel and t["id"] == sel[0]), None)
 
     def _add_template(self):
+        if not self._guard_not_sending("add a template"):
+            return
         dlg = TemplateDialog(self)
         if dlg.result:
-            dlg.result["id"] = f"t{int(time.time()*1000)}"
+            dlg.result["id"] = new_id("t")
+            dlg.result["name"] = unique_name(
+                dlg.result["name"],
+                [x.get("name", "") for x in self.store.data["templates"]])
             self.store.data["templates"].append(dlg.result)
             self.store.save(); self.refresh_all()
 
@@ -1948,6 +2359,10 @@ class App(tk.Tk if tk is not None else object):
             messagebox.showinfo(APP_NAME, "Select a template first."); return
         dlg = TemplateDialog(self, t)
         if dlg.result:
+            dlg.result["name"] = unique_name(
+                dlg.result["name"],
+                [x.get("name", "") for x in self.store.data["templates"]
+                 if x["id"] != t["id"]])
             t.update(dlg.result); self.store.save(); self.refresh_all()
 
     def _delete_template(self):
@@ -2008,6 +2423,8 @@ class App(tk.Tk if tk is not None else object):
         messagebox.showinfo(APP_NAME, "Blacklist saved.")
 
     def _import_blacklist(self):
+        if not self._guard_not_sending("import the blacklist"):
+            return
         path = filedialog.askopenfilename(filetypes=[("Text", "*.txt"), ("All", "*.*")])
         if path:
             with open(path, encoding="utf-8", errors="ignore") as f:
@@ -2107,10 +2524,30 @@ class App(tk.Tk if tk is not None else object):
         tpl = next((t for t in self.store.data["templates"]
                     if t["name"] == self.camp_tpl.get()), None)
         try:
-            delay = max(0, float(self.camp_delay.get()))
-        except Exception:
-            delay = 5
+            delay = parse_float_field(
+                self.camp_delay.get(), "Delay between emails",
+                minimum=0, maximum=86400)
+        except ValueError:
+            delay = None  # caller must surface this, never guess
         return lst, tpl, delay
+
+    def _campaign_numbers(self):
+        """(delay, batch_size, batch_pause) or None after showing
+        the exact numeric error. Typos never silently uncap."""
+        try:
+            delay = parse_float_field(self.camp_delay.get(),
+                                      "Delay between emails",
+                                      minimum=0, maximum=86400)
+            batch_size = parse_int_field(self.camp_batch_size.get(),
+                                         "Batch size", allow_blank=True,
+                                         minimum=0) or 0
+            batch_pause = parse_float_field(
+                self.camp_batch_pause.get(), "Batch pause",
+                allow_blank=True, minimum=0, maximum=86400) or 0.0
+        except ValueError as e:
+            messagebox.showerror(APP_NAME, str(e))
+            return None
+        return delay, batch_size, batch_pause
 
     def _sendable_contacts(self, lst):
         # Group 4: count only contacts the sender will actually try.
@@ -2125,7 +2562,7 @@ class App(tk.Tk if tk is not None else object):
             if email.lower() in seen:  # duplicate row: never mail twice
                 continue
             seen.add(email.lower())
-            if skip_black and email.lower() in black:
+            if skip_black and is_suppressed(email, black):
                 n_black += 1; continue
             sendable.append(c)
         return sendable, n_black, n_invalid
@@ -2137,27 +2574,28 @@ class App(tk.Tk if tk is not None else object):
         lst, tpl, delay = self._campaign_inputs()
         if not lst:
             messagebox.showinfo(APP_NAME, "Pick a contact list first."); return
+        numbers = self._campaign_numbers()
+        if numbers is None:
+            return
+        delay, _bs, _bp = numbers
         sendable, n_black, n_invalid = self._sendable_contacts(lst)
         need = len(sendable)
-        caps = [self.store.remaining(s) for s in self.store.data["servers"]]
+        # Dedupe identical host+username: one counter, counted once.
+        _servers = dedupe_servers(self.store.data["servers"],
+                                  self.store._counter_key)
+        caps = [self.store.remaining(s) for s in _servers]
         cap = sum(int(r or 0) for r in caps if r is not None)
         uncapped = any(r is None for r in caps)
         blocked = cap == 0 and not uncapped and bool(caps)
         full_cap = sum(int(s.get("daily_limit") or 0)
-                       for s in self.store.data["servers"]
-                       if s.get("daily_limit"))
-        pm_total = sum(int(s["per_minute"]) for s in self.store.data["servers"]
+                       for s in _servers if s.get("daily_limit"))
+        pm_total = sum(int(s["per_minute"]) for s in _servers
                        if s.get("per_minute")) or None
-        try:
-            _bs = int(self.camp_batch_size.get() or 0)
-            _bp = float(self.camp_batch_pause.get() or 0)
-        except Exception:
-            _bs, _bp = 0, 0.0
         days, eta_min = capacity_plan(need, cap, full_cap, delay,
                                       pm_total, _bs, _bp)
         _sample = sendable[0] if sendable else dict(email="sample@example.com", name="Sample")
-        _unk = sorted(set(find_unknown_placeholders(tpl.get("subject", ""), _sample)) |
-                      set(find_unknown_placeholders(tpl.get("body", ""), _sample)))
+        _unk = sorted(set(find_unknown_placeholders((tpl or {}).get("subject", ""), _sample)) |
+                      set(find_unknown_placeholders((tpl or {}).get("body", ""), _sample)))
         msg = (f"Recipients in list: {len(lst.get('contacts', []))}  "
                f"Sendable: {need}  Skipped: {n_black} blacklisted, "
                f"{n_invalid} invalid\nRemaining capacity today "
@@ -2187,19 +2625,20 @@ class App(tk.Tk if tk is not None else object):
         messagebox.showinfo(APP_NAME, msg)
 
     def _save_campaign(self):
+        if not self._guard_not_sending("save a campaign"):
+            return
         lst, tpl, delay = self._campaign_inputs()
+        numbers = self._campaign_numbers()
+        if numbers is None:
+            return
+        delay, _bs, _bp = numbers
         name = self.camp_name.get().strip()
         if not (name and lst and tpl):
             messagebox.showinfo(APP_NAME, "Give a name and pick a list + template.")
             return
         self.store.data["campaigns"] = [
             c for c in self.store.data["campaigns"] if c["name"] != name]
-        try:
-            _bs = int(self.camp_batch_size.get() or 0)
-            _bp = float(self.camp_batch_pause.get() or 0)
-        except Exception:
-            _bs, _bp = 0, 0.0
-        self.store.data["campaigns"].append(dict(
+        self.store.data["campaigns"].append(dict(id=new_id("c"),
             name=name, list=lst["name"], template=tpl["name"], delay=delay,
             batch_size=_bs, batch_pause=_bp,
             reply_to=self.camp_reply.get().strip()))
@@ -2238,7 +2677,8 @@ class App(tk.Tk if tk is not None else object):
                 break
             time.sleep(min(0.2, end - time.time()))
 
-    def _log(self, server, email, subject, status, error):
+    def _log(self, server, email, subject, status, error, campaign="",
+             campaign_id="", template="", template_id="", variant=""):
         # Group 2: batch saves — append in memory, flush to disk
         # every 20 log rows (or on campaign end / stop), instead of
         # rewriting the whole mailforge_data.json on every email.
@@ -2248,7 +2688,10 @@ class App(tk.Tk if tk is not None else object):
             time=datetime.now().isoformat(timespec="seconds"),
             server_id=server["id"] if server else "",
             server=server.get("name", "") if server else "",
-            email=email, subject=subject, status=status, error=error))
+            email=email, subject=subject, status=status, error=error,
+            campaign=campaign, campaign_id=campaign_id,
+            template=template, template_id=template_id,
+            variant=variant))
         self._pending_saves = getattr(self, "_pending_saves", 0) + 1
         self._flush_save()
 
@@ -2258,28 +2701,43 @@ class App(tk.Tk if tk is not None else object):
     # -- campaign resume (Group 1) --------------------------------
     def _progress(self, key):
         return self.store.data.setdefault("campaign_progress", {}).get(key or "")
+    def _progress_set(self, key, field):
+        cache_key = (key, field)
+        cached = self._progress_sets.get(cache_key)
+        if cached is None:
+            prog = self._progress(key) or {}
+            cached = {str(e).lower() for e in prog.get(field, [])}
+            self._progress_sets[cache_key] = cached
+        return cached
     def _mark_progress_sent(self, key, email):
+        # O(1) per send (v1.5 B1): set lookup, list append only.
         if not key:
             return
         prog = self.store.data.setdefault("campaign_progress", {}).setdefault(
             key, dict(sent_emails=[], failed_emails=[], list="", template=""))
-        sent = prog.setdefault("sent_emails", [])
-        if email.lower() not in {e.lower() for e in sent}:
-            sent.append(email)
-        failed = prog.setdefault("failed_emails", [])
-        prog["failed_emails"] = [e for e in failed
-                                 if e.lower() != email.lower()]
+        sent_set = self._progress_set(key, "sent_emails")
+        if email.lower() not in sent_set:
+            sent_set.add(email.lower())
+            prog.setdefault("sent_emails", []).append(email)
+        failed_set = self._progress_set(key, "failed_emails")
+        if email.lower() in failed_set:
+            failed_set.discard(email.lower())
+            prog["failed_emails"] = [e for e in prog.get("failed_emails", [])
+                                     if e.lower() != email.lower()]
     def _mark_progress_failed(self, key, email):
         if not key:
             return
         prog = self.store.data.setdefault("campaign_progress", {}).setdefault(
             key, dict(sent_emails=[], failed_emails=[], list="", template=""))
-        failed = prog.setdefault("failed_emails", [])
-        if email.lower() not in {e.lower() for e in failed}:
-            failed.append(email)
+        failed_set = self._progress_set(key, "failed_emails")
+        if email.lower() not in failed_set:
+            failed_set.add(email.lower())
+            prog.setdefault("failed_emails", []).append(email)
     def _clear_progress(self, key):
         if key:
             self.store.data.setdefault("campaign_progress", {}).pop(key, None)
+            self._progress_sets.pop((key, "sent_emails"), None)
+            self._progress_sets.pop((key, "failed_emails"), None)
 
     def _start_send(self):
         if self.send_state["running"]:
@@ -2334,16 +2792,10 @@ class App(tk.Tk if tk is not None else object):
         p["list"] = lst["name"]; p["template"] = tpl["name"]
         p.setdefault("failed_emails", [])
         self.store.save()
-        # Group 4: read the visible batch-pause fields here, on the
-        # main thread — the worker thread must not read Tk widgets.
-        try:
-            batch_size = int(self.camp_batch_size.get() or 0)
-        except Exception:
-            batch_size = 0
-        try:
-            batch_pause = float(self.camp_batch_pause.get() or 0)
-        except Exception:
-            batch_pause = 0.0
+        numbers = self._campaign_numbers()
+        if numbers is None:
+            return
+        delay, batch_size, batch_pause = numbers
         self.send_state = dict(running=True, paused=False, stop=False)
         self._update_button_states()
         _reply_to = self.camp_reply.get().strip() if hasattr(self, "camp_reply") else ""
@@ -2363,12 +2815,14 @@ class App(tk.Tk if tk is not None else object):
         self.send_state["stop"] = True
 
     def _send_worker(self, lst, tpl, delay, servers, camp_name="", resume_emails=None,
-                     batch_size=0, batch_pause=0.0, reply_to=""):
-        # Group 2: one reused SMTP connection per server (conns),
-        # cached daily counts via Store.sent_today(), batched saves
-        # via _log()/_flush_save(), throttled UI refresh.
-        # Group 3: transient failures retried via send_with_retry().
-        # Group 4: batch pause after every batch_size sends.
+                     batch_size=0, batch_pause=0.0, reply_to="", options=None):
+        # v1.5: circuit breaker for server-level failures (auth /
+        # connect): a broken server is taken out of rotation after
+        # 3 consecutive server-level failures instead of failing
+        # every recipient one by one. Pre-send failures (auth,
+        # refused, DNS) retry the same contact on the next server —
+        # nothing was accepted, so no duplicate is possible.
+        options = options or {}
         black = {b.lower() for b in self.store.data["blacklist"]}
         skip_black = self.store.data["settings"].get("skip_blacklist", True)
         contacts, _seen = [], set()
@@ -2381,13 +2835,16 @@ class App(tk.Tk if tk is not None else object):
         resume_emails = resume_emails or set()
         sendable, n_black, n_invalid = self._sendable_contacts(lst)
         capped_out = False
-        idx = 0  # rotation pointer
+        idx = 0
         last_send_per_server = {}
+        last_send_per_domain = {}
         conns = {}
         sent_since_batch = 0
+        broken = set()          # server ids out of rotation (breaker)
+        server_failures = {}    # consecutive server-level failures
         self.after(0, lambda: self._say(
             f"Starting: {total} recipients ({len(sendable)} sendable, "
-            f"{n_black} blacklisted, {n_invalid} invalid), "
+            f"{n_black} suppressed, {n_invalid} invalid), "
             f"{len(servers)} server(s), delay {delay}s. Official daily "
             f"caps are enforced."))
         try:
@@ -2399,6 +2856,7 @@ class App(tk.Tk if tk is not None else object):
                         "Stopped by user. Progress saved - start the same "
                         "campaign again to resume."))
                     break
+                self._flush_save()  # time-based flush (v1.5 A)
                 done += 1
                 email = contact.get("email", "")
                 if email.lower() in resume_emails:
@@ -2406,68 +2864,132 @@ class App(tk.Tk if tk is not None else object):
                     self.after(0, lambda d=done: self.progress.config(
                         maximum=total, value=d))
                     continue
-                if skip_black and email.lower() in black:
+                if skip_black and is_suppressed(email, black):
                     skipped += 1
-                    self._log(None, email, tpl.get("subject", ""), "skipped-blacklist", "")
+                    self._log(None, email, tpl.get("subject", ""),
+                              "skipped-blacklist", "", **self._log_meta(options, tpl))
                     continue
                 if not EMAIL_RE.match(email):
                     skipped += 1
-                    self._log(None, email, tpl.get("subject", ""), "skipped-invalid", "")
+                    self._log(None, email, tpl.get("subject", ""),
+                              "skipped-invalid", "", **self._log_meta(options, tpl))
                     continue
-                # --- pick next server that is under its official cap -----
-                # Group 2: call remaining() once per candidate, not twice.
-                server = None
-                for _ in range(len(servers)):
-                    cand = servers[idx % len(servers)]; idx += 1
-                    left = self.store.remaining(cand)
-                    if left is None or left > 0:
-                        server = cand; break
-                if server is None:
+                # send window (v1.5 C): wait inside the window
+                while not in_send_window(options.get("window_start", ""),
+                                         options.get("window_end", "")) \
+                        and not self.send_state["stop"]:
                     self.after(0, lambda: self._say(
-                        "ALL servers have reached their official daily limit. "
-                        "Campaign auto-paused - add another server or wait "
-                        "until tomorrow."))
-                    capped_out = True
-                    self._log(None, email, "", "paused-all-capped",
-                              "All SMTP servers at their official daily limit")
+                        "Outside the send window — waiting. Stop to cancel."))
+                    self._sleep_interruptible(30)
+                if self.send_state["stop"]:
                     break
-                # --- per-minute rate cap --------------------------------
-                pm = server.get("per_minute")
-                if pm:
-                    wait = 60.0 / float(pm) - (time.time() - last_send_per_server.get(server["id"], 0))
+                variant = ""
+                eff_tpl = tpl
+                if options.get("ab_enabled") and options.get("subject_b"):
+                    variant = ab_variant(email, camp_name)
+                    if variant == "B":
+                        eff_tpl = dict(tpl, subject=options["subject_b"])
+                # per-recipient-domain throttling (v1.5 B)
+                domain_delay = float(options.get("domain_delay") or 0)
+                if domain_delay > 0:
+                    domain = email.rsplit("@", 1)[-1].lower()
+                    wait = domain_delay - (time.time()
+                                           - last_send_per_domain.get(domain, 0))
                     if wait > 0:
-                        self._sleep_interruptible(min(wait, 60))
+                        self._sleep_interruptible(wait)
                         if self.send_state["stop"]:
                             break
-                # --- send, with retry for transient failures ------------
-                ok, err, attempts = send_with_retry(
-                    server, contact, tpl, conns,
-                    stop_check=lambda: self.send_state["stop"], reply_to=reply_to)
+                ok = False; err = ""; attempts = 0; server = None
+                tried = set()
+                while True:
+                    server = None
+                    for _ in range(len(servers)):
+                        cand = servers[idx % len(servers)]; idx += 1
+                        if cand.get("id") in broken or cand.get("id") in tried:
+                            continue
+                        if not cand.get("active", True):
+                            continue
+                        left = self.store.remaining(cand)
+                        if left is None or left > 0:
+                            server = cand; break
+                    if server is None:
+                        break
+                    tried.add(server.get("id"))
+                    pm = server.get("per_minute")
+                    if pm:
+                        wait = 60.0 / float(pm) - (
+                            time.time()
+                            - last_send_per_server.get(server["id"], 0))
+                        if wait > 0:
+                            self._sleep_interruptible(min(wait, 60))
+                            if self.send_state["stop"]:
+                                break
+                    ok, err, attempts, exc = send_with_retry_ex(
+                        server, contact, eff_tpl, conns,
+                        stop_check=lambda: self.send_state["stop"],
+                        reply_to=reply_to,
+                        footer=options.get("footer", ""),
+                        attachments=options.get("attachments") or [])
+                    if ok:
+                        server_failures[server["id"]] = 0
+                        record_server_health(server, True, "")
+                        break
+                    if exc is not None and is_server_level_error(exc):
+                        n = server_failures.get(server["id"], 0) + 1
+                        server_failures[server["id"]] = n
+                        record_server_health(server, False, err)
+                        if n >= 3 or is_pre_send_error(exc):
+                            broken.add(server["id"])
+                            self.after(0, lambda s=server, e=err: self._say(
+                                f"Server '{s.get('name','')}' taken out of "
+                                f"rotation (server-level failure: {e}). "
+                                "Fix it and restart/resume to use it again."))
+                        if is_pre_send_error(exc) and len(tried) < len(servers):
+                            continue  # nothing accepted: try next server
+                    break
+                if server is None and not ok and not tried:
+                    self.after(0, lambda: self._say(
+                        "No usable server: all are capped, disabled or "
+                        "failing. Campaign auto-paused - progress saved; "
+                        "resume after fixing/adding a server or tomorrow."))
+                    capped_out = True
+                    self._log(None, email, "", "paused-all-capped",
+                              "All SMTP servers capped, disabled or failing",
+                              **self._log_meta(options, tpl, variant))
+                    break
                 if ok:
                     last_send_per_server[server["id"]] = time.time()
+                    last_send_per_domain[email.rsplit("@", 1)[-1].lower()] = time.time()
                     sent += 1
                     sent_since_batch += 1
                     self._mark_progress_sent(camp_name, email)
-                    self._log(server, email, personalise(tpl.get("subject", ""), contact), "sent", "")
-                    self.after(0, lambda e=email, s=server: self._say(f"Sent -> {e}  via {s.get('name','')}"))
-                    # Group 4: batch pause (visible campaign setting).
+                    self._log(server, email,
+                              personalise(eff_tpl.get("subject", ""), contact),
+                              "sent", "",
+                              **self._log_meta(options, tpl, variant))
+                    self.after(0, lambda e=email, s=server: self._say(
+                        f"Sent -> {e}  via {s.get('name','')}"))
                     if (batch_size > 0 and batch_pause > 0
                             and sent_since_batch >= batch_size
                             and done < total and not self.send_state["stop"]):
                         self.after(0, lambda: self._say(
                             f"Batch pause: {batch_pause:g}s after "
                             f"{batch_size} sends."))
-                        self._flush_save()
+                        self._flush_save(force=True)
                         self._sleep_interruptible(batch_pause)
                         sent_since_batch = 0
                 else:
                     failed += 1
                     self._mark_progress_failed(camp_name, email)
-                    self._log(server, email, tpl.get("subject", ""), "failed", err)
+                    self._log(server, email, eff_tpl.get("subject", ""),
+                              "failed", err,
+                              **self._log_meta(options, tpl, variant))
+                    if options.get("auto_suppress") and exc is not None \
+                            and _smtp_code(exc) in (550, 551, 553):
+                        self._pending_suppress.append(email.lower())
                     retry_note = f" (after {attempts} attempts)" if attempts > 1 else ""
-                    self.after(0, lambda e=email, err=err, rn=retry_note: self._say(f"FAILED -> {e}{rn}: {err}"))
-                # Group 2: refresh the server/dashboard counts at most
-                # every 20 emails, not after every single email.
+                    self.after(0, lambda e=email, err=err, rn=retry_note:
+                               self._say(f"FAILED -> {e}{rn}: {err}"))
                 if done % 20 == 0 or done >= total:
                     self.after(0, lambda d=done: (
                         self.progress.config(maximum=total, value=d),
@@ -2477,7 +2999,7 @@ class App(tk.Tk if tk is not None else object):
                         maximum=total, value=d))
                 if delay:
                     self._sleep_interruptible(delay)
-        except Exception as e:  # T21: never wedge in "running"
+        except Exception as e:
             self.after(0, lambda e=e: self._say(
                 f"Campaign stopped by an internal error: {e} "
                 f"Progress is saved; start again to resume."))
@@ -2485,9 +3007,6 @@ class App(tk.Tk if tk is not None else object):
             for conn in list(conns.values()):
                 _close_conn(conn)
             conns.clear()
-            # T6: progress is cleared only when every sendable contact
-            # succeeded (or was skipped/resumed). Failures or a cap-out
-            # keep progress, so resume retries exactly what's left.
             completed = (not self.send_state["stop"] and not capped_out
                          and done >= total and failed == 0)
             if completed:
@@ -2501,7 +3020,34 @@ class App(tk.Tk if tk is not None else object):
                           f"Skipped: {skipped}  Resumed (already sent): {resumed}"
                           + ("" if completed else
                              "  Progress kept — start again to resume/retry.")),
-                self.refresh_all()))
+                self.refresh_all(),
+                self._offer_auto_suppress(),
+                self._maybe_auto_resume(capped_out)))
+
+    def _offer_auto_suppress(self):
+        pending = sorted(set(getattr(self, "_pending_suppress", [])))
+        self._pending_suppress = []
+        if not pending:
+            return
+        if messagebox.askyesno(
+                APP_NAME, f"{len(pending)} address(es) hard-bounced "
+                "(550/551/553). Add them to the suppression list so "
+                "they are never mailed again?"):
+            add_suppression(self.store.data, pending,
+                            reason="hard bounce", source="auto-suppress")
+            self.store.save(); self.refresh_all()
+
+    def _maybe_auto_resume(self, capped_out):
+        # v1.5 C hook: overridden behaviour wired in Bundle C.
+        pass
+
+    def _log_meta(self, options, tpl, variant=""):
+        return dict(campaign=(options or {}).get("campaign_name", ""),
+                    campaign_id=(options or {}).get("campaign_id", ""),
+                    template=(tpl or {}).get("name", ""),
+                    template_id=(tpl or {}).get("id", ""),
+                    variant=variant)
+
 
     # ---------------- Send Limits tab ------------------------------
     def _limits_tab(self):
@@ -2669,9 +3215,20 @@ class ServerDialog(tk.Toplevel if tk is not None else object):
         self.provider_box.grid(row=row, column=1, padx=8, pady=3); row += 1
         self.provider_box.bind("<<ComboboxSelected>>",
                                lambda e: self._on_provider_pick())
+        self._orig_active = (server or {}).get("active", True)
         self._orig_password = (server or {}).get("password", "") or ""
         self._provider_manual = False
+        # A2: remember the caps the CURRENT provider auto-filled, so
+        # editing host Gmail->Outlook refills 500 -> 10,000 instead
+        # of keeping the stale cap as if the user had typed it.
+        _cur = next((x for x in PROVIDERS
+                     if x["name"] == (server or {}).get("provider")), None)
         self._auto_caps = {}
+        if _cur is not None:
+            self._auto_caps = {
+                "daily_limit": "" if _cur["daily"] is None else str(_cur["daily"]),
+                "per_minute": "" if _cur["per_minute"] is None else str(_cur["per_minute"])}
+            self._monthly_limit = _cur.get("monthly")
         self._last_host = self.entries["host"].get().strip().lower()
         self._provider = (server or {}).get("provider", "Custom / Own server")
         if self._provider in [p["name"] for p in PROVIDERS]:
@@ -2743,9 +3300,18 @@ class ServerDialog(tk.Toplevel if tk is not None else object):
         self._last_host = host
 
     def _save(self):
-        def num(key):
-            v = self.entries[key].get().strip()
-            return int(v) if v.isdigit() else None
+        try:
+            _port = parse_int_field(self.entries["port"].get(), "Port",
+                                    minimum=1, maximum=65535)
+            _daily = parse_int_field(self.entries["daily_limit"].get(),
+                                     "Daily limit", allow_blank=True,
+                                     minimum=0)
+            _pm = parse_int_field(self.entries["per_minute"].get(),
+                                  "Per-minute limit", allow_blank=True,
+                                  minimum=0)
+        except ValueError as e:
+            messagebox.showerror(APP_NAME, str(e), parent=self)
+            return
         host = self.entries["host"].get().strip()
         if not host:
             messagebox.showerror(APP_NAME, "SMTP host is required.", parent=self)
@@ -2783,14 +3349,16 @@ class ServerDialog(tk.Toplevel if tk is not None else object):
             password = self._orig_password
         self.result = dict(
             name=self.entries["name"].get().strip() or host,
-            host=host, port=num("port") or 587,
+            host=host, port=_port,
             username=username,
             password=password,
             from_email=from_email,
             from_name=self.entries["from_name"].get().strip(),
-            daily_limit=num("daily_limit"), per_minute=num("per_minute"),
+            daily_limit=_daily, per_minute=_pm,
             monthly_limit=getattr(self, "_monthly_limit", None),
-            security=security, active=True, allow_plain_login=allow_plain,
+            security=security,
+            active=getattr(self, "_orig_active", True),
+            allow_plain_login=allow_plain,
             provider=getattr(self, "_provider", "Custom / Own server"))
         self.destroy()
 

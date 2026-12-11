@@ -35,6 +35,16 @@ jobs:
         run: python -m py_compile mailforge-pro.py
       - name: "Run unit tests (headless, no network, no GUI)"
         run: python -m unittest discover -s tests -v
+      - name: "Ruff (syntax, undefined names, lambda capture)"
+        run: |
+          python -m pip install "ruff==0.17.7"
+          python -m ruff check mailforge-pro.py tests/
+      - name: "GUI smoke (xvfb, Ubuntu 3.12 leg only)"
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb python3-tk
+          xvfb-run -a python3 tests/gui_smoke.py
       - name: "Check release files are present"
         shell: bash
         run: |

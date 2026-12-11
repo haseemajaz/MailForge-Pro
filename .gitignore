@@ -8,3 +8,10 @@ atlas_data.json
 # Python
 __pycache__/
 *.py[cod]
+
+*.lock
+*.tmp
+*.before-restore-*
+mailforge_data.json.restore.tmp
+backups/
+attachments/

@@ -125,8 +125,6 @@ class TestPureHelpers(unittest.TestCase):
         self.assertIn("mailto:me@example.com", msg["List-Unsubscribe"])
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestErrorClassification(unittest.TestCase):
@@ -329,3 +327,132 @@ class TestProviderAndMonthly(TempStoreCase):
         self.assertIsNotNone(first)
         self.assertIsNone(mf.acquire_single_instance(lock_path))
         first.close()
+
+
+class TestValidateDeep(unittest.TestCase):
+    def test_nested_junk_rejected(self):  # A1
+        for bad in (
+                {"lists": [{"name": "L", "contacts": [{"email": ["x"]}]}]},
+                {"lists": [{"name": "L", "contacts": "nope"}]},
+                {"daily_counts": {"2026-12-11": {"k": "many"}}},
+                {"campaign_progress": {"k": {"sent_emails": [1]}}},
+                {"servers": [{"host": "h", "port": 99999}]},
+                {"servers": [{"host": "h", "daily_limit": -1}]},
+                {"settings": {"delay_seconds": float("inf")}},
+                {"templates": [{"name": "T", "body": {"x": 1}}]},
+                {"log": [{"email": {"nested": 1}}]}):
+            self.assertTrue(mf.validate_data(bad)[1], bad)
+
+    def test_future_schema_refused_not_downgraded(self):  # A1
+        data, err = mf.validate_data({"schema_version": 99})
+        self.assertIsNone(data); self.assertIn("newer", err)
+
+    def test_duplicate_names_and_ids_made_unique(self):
+        data, err = mf.validate_data({"lists": [
+            {"id": "x", "name": "News", "contacts": []},
+            {"id": "x", "name": "news", "contacts": []}]})
+        self.assertEqual(err, "")
+        self.assertNotEqual(data["lists"][0]["id"], data["lists"][1]["id"])
+        self.assertEqual(data["lists"][1]["name"], "news (2)")
+
+
+class TestNumericAndMonthly(TempStoreCase):
+    def test_numeric_typos_are_errors(self):
+        for bad in ("50o", "1.5", "inf", "nan"):
+            with self.assertRaises(ValueError):
+                mf.parse_int_field(bad, "Daily limit", allow_blank=True)
+        with self.assertRaises(ValueError):
+            mf.parse_float_field("inf", "Delay")
+        self.assertIsNone(mf.parse_int_field("", "X", allow_blank=True))
+
+    def test_monthly_cap_binds_without_daily_cap(self):
+        store = mf.Store()
+        srv = dict(id="s1", host="h", username="u", daily_limit=None,
+                   monthly_limit=1)
+        self.assertEqual(store.remaining(srv), 1)
+        store.record_sent(srv)
+        self.assertEqual(store.remaining(srv), 0)
+
+    def test_capacity_dedupes_duplicate_servers(self):
+        store = mf.Store()
+        a = dict(id="1", host="h", username="u", daily_limit=10)
+        b = dict(id="2", host="H", username="U", daily_limit=10)
+        self.assertEqual(len(mf.dedupe_servers(
+            [a, b], store._counter_key)), 1)
+
+
+class TestCircuitBreaker(TempStoreCase):
+    def test_auth_is_server_level_and_not_retried(self):  # B2
+        err = smtplib.SMTPAuthenticationError(535, b"bad")
+        self.assertTrue(mf.is_server_level_error(err))
+        self.assertTrue(mf.is_pre_send_error(err))
+        orig = mf.smtp_connect
+        mf.smtp_connect = lambda server: (_ for _ in ()).throw(err)
+        try:
+            ok, _e, attempts, exc = mf.send_with_retry_ex(
+                dict(id="s", host="h", username="me@example.com",
+                     from_email="me@example.com"),
+                dict(email="you@example.com"),
+                dict(subject="Hi", body="B", format="Plain text"), {})
+        finally:
+            mf.smtp_connect = orig
+        self.assertFalse(ok); self.assertEqual(attempts, 1)
+
+    def test_worker_fails_over_to_next_server(self):
+        app = mf.App.__new__(mf.App)
+        app.store = mf.Store()
+        app.send_state = dict(running=True, paused=False, stop=False)
+        app._pending_saves = 0; app._last_flush = 0
+        app._progress_sets = {}; app._pending_suppress = []
+        app.after = lambda ms, fn=None: fn() if fn else None
+        app._say = lambda text: None
+        app.refresh_all = lambda: None
+        app._refresh_servers = lambda: None
+        app._refresh_dashboard = lambda: None
+        app._offer_auto_suppress = lambda: None
+        app._maybe_auto_resume = lambda capped: None
+        class P:
+            def config(self, **kw): pass
+        app.progress = P()
+        sent = []
+        class FakeConn:
+            def send_message(self, msg): sent.append(msg["To"])
+            def quit(self): pass
+            def close(self): pass
+        orig = mf.smtp_connect
+        def connect(server):
+            if server["id"] == "bad":
+                raise smtplib.SMTPAuthenticationError(535, b"bad")
+            return FakeConn()
+        mf.smtp_connect = connect
+        servers = [dict(id="bad", name="Bad", host="h1",
+                        username="a@example.com",
+                        from_email="a@example.com", daily_limit=10),
+                   dict(id="good", name="Good", host="h2",
+                        username="b@example.com",
+                        from_email="b@example.com", daily_limit=10)]
+        try:
+            app._send_worker(
+                dict(name="L", contacts=[dict(email="x@example.com"),
+                                         dict(email="y@example.com")]),
+                dict(name="T", subject="Hi", body="B",
+                     format="Plain text"),
+                0, servers, camp_name="k")
+        finally:
+            mf.smtp_connect = orig
+        self.assertEqual(sent, ["x@example.com", "y@example.com"])
+        statuses = [r["status"] for r in app.store.data["log"]]
+        self.assertEqual(statuses.count("sent"), 2)
+
+    def test_progress_marking_is_set_based(self):  # B1
+        app = mf.App.__new__(mf.App)
+        app.store = mf.Store(); app._progress_sets = {}
+        for i in range(50):
+            app._mark_progress_sent("k", f"u{i}@example.com")
+            app._mark_progress_sent("k", f"u{i}@example.com")
+        prog = app.store.data["campaign_progress"]["k"]
+        self.assertEqual(len(prog["sent_emails"]), 50)
+
+
+if __name__ == "__main__":
+    unittest.main()
