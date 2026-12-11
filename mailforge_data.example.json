@@ -1,4 +1,5 @@
 {
+  "schema_version": 2,
   "servers": [
     {
       "host": "smtp.gmail.com",
@@ -19,7 +20,15 @@
   "log": [],
   "daily_counts": {},
   "campaign_progress": {},
-  "onboarding": {"tested": false, "test_sent": false},
-  "settings": {"delay_seconds": 5, "skip_blacklist": true, "theme": "light"},
-  "_note": "EXAMPLE ONLY. Copyright (c) 2026 Tetra Technology. The app creates the real mailforge_data.json on first run."
+  "onboarding": {
+    "tested": false,
+    "test_sent": false
+  },
+  "settings": {
+    "delay_seconds": 5,
+    "skip_blacklist": true,
+    "theme": "Light"
+  },
+  "_note": "EXAMPLE ONLY. Copyright (c) 2026 Tetra Technology. The app creates the real mailforge_data.json on first run.",
+  "monthly_counts": {}
 }

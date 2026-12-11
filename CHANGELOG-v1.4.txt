@@ -1,0 +1,73 @@
+MailForge Pro - Changelog
+Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
+==========================================================
+
+v1.4.0 (2026-12-11) - safety, send-engine, data, visual overhaul
+----------------------------------------------------------------
+Implemented from the v1.4 improvement audit (A -> B -> C -> D),
+with the project's first automated test suite (36 unit tests,
+run in CI on Ubuntu/Windows x Python 3.9/3.12).
+
+A. SAFETY FIXES
+- Atlas migration fixed: an old atlas_data.json next to the app
+  is now really loaded once and saved as mailforge_data.json
+  (the legacy path previously pointed at the new filename).
+- Removing a contact while search is active now removes the
+  person shown, not a different contact.
+- Unknown SMTP security values are refused instead of falling
+  through to a cleartext password login.
+- A daily limit of 0 now means blocked, never unlimited.
+- Report CSV export is protected against spreadsheet formula
+  injection.
+
+B. SEND-ENGINE INTEGRITY
+- Log, daily counts and campaign progress flush to disk every
+  few seconds; closing the window mid-campaign stops and saves.
+- Resume is keyed by campaign name + list + template; unnamed
+  campaigns get an automatic name so they can resume too.
+- Progress is cleared only when every sendable contact
+  succeeded; failures and cap-outs keep progress so resume
+  retries exactly what is left.
+- Dropped/stale SMTP connections reconnect and retry once;
+  errors are classified by exception type and SMTP code, never
+  scraped from message text.
+- Capacity check maths fixed (days at full daily capacity;
+  ETA includes rate caps and batch pauses).
+
+C. DATA SAFETY + IMPORT
+- Restore validates the backup's shape before replacing
+  anything; data files carry a schema_version; data changes
+  are blocked while a campaign is sending.
+- Locked atomic saves, save errors shown in the app, and a
+  single-instance guard (no second copy clobbering data).
+- DPAPI failures are warned about, never silent; an
+  undecryptable stored password is never overwritten by blank;
+  backups warn that they contain passwords.
+- Contact import is transactional and handles headerless CSV,
+  tab/semicolon files, duplicate headers and non-UTF-8 files;
+  duplicates are removed at import, add and send time.
+- Provider detection is host-based and caps refill when the
+  host changes; daily caps are per calendar day (wording
+  aligned), counts survive host/username edits, Amazon SES
+  sandbox 1/second and SMTP2GO 1,000/month are enforced.
+- Personalisation is single-pass and case-insensitive, unknown
+  placeholders inside spintax are reported, header values are
+  CR/LF-stripped and validated, HTML templates escape contact
+  values and include a real plain-text part.
+
+D. VISUAL OVERHAUL
+- Complete light AND dark themes (dark was unreadable);
+  toggling either way fully resets. Scrollbars everywhere.
+- Dashboard stat rows replace the text wall; capacity bars
+  turn amber/red near the cap; first-run checklist collapses
+  when done; everything fits the 900x600 minimum window.
+- Tables stretch, zebra-stripe and right-align numbers;
+  report status is colour-coded; empty states explain what to
+  do; buttons enable/disable with selection and send state.
+- Dialogs are centred with focus, Enter/Esc and a primary
+  Save; primary/danger button hierarchy; window icon;
+  tooltips; responsive note wrapping.
+
+Not yet verified on a real PC: live SMTP send, and DPAPI
+round-trip on Windows. Test those two first on your PC before
+a big campaign.

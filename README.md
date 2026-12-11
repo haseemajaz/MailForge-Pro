@@ -2,11 +2,11 @@
 
 **A desktop email campaign manager that sends through your own SMTP servers — and enforces each provider's official sending limits.**
 
-MailForge Pro v1.3.0 by **Tetra Technology** is a single-file Python desktop app (Tkinter, standard library only — no pip installs). Add the SMTP servers you own, import your contact lists, personalise templates, and run campaigns with rotation, daily-cap enforcement, pause/resume, and a full send log.
+MailForge Pro v1.4.0 by **Tetra Technology** is a single-file Python desktop app (Tkinter, standard library only — no pip installs). Add the SMTP servers you own, import your contact lists, personalise templates, and run campaigns with rotation, daily-cap enforcement, pause/resume, and a full send log.
 
 > **Copyright © 2026 Tetra Technology.** Licensed under the [Apache License 2.0](LICENSE) — free to use, copy, modify, and distribute under its terms.
 
-![MailForge Pro dashboard — first-run checklist and daily capacity](screenshot.png)
+![MailForge Pro dashboard — daily capacity and at-a-glance stats](screenshot.png)
 
 ## Highlights
 
@@ -15,7 +15,8 @@ MailForge Pro v1.3.0 by **Tetra Technology** is a single-file Python desktop app
 - **Contact lists** — TXT/CSV import, de-duplication, validation, blacklist suppression, and country / domain (TLD) filtering, with search.
 - **Templates** — personalisation with `{name}`, `{email}`, `{company}`, `{city}`, `{country}`, or any CSV column; plain-text or HTML; spintax `{Hello|Hi|Hey}`; unknown-placeholder warnings so typos like `{nmae}` don't silently disappear.
 - **Campaigns** — multiple saved campaigns, custom delay, batch pause, live progress, pause / resume / stop, and Reply-To + List-Unsubscribe headers on every message.
-- **Reports** — searchable send log with CSV export (opens in Excel).
+- **Reports** — searchable send log with colour-coded status and formula-safe CSV export (opens in Excel).
+- **Light and dark themes** — complete palettes for both, scrollbars everywhere, empty-state guidance, and state-aware buttons.
 - **Local data, backup/restore** — everything lives in `mailforge_data.json` next to the app; Dashboard buttons back it up and restore it with a safety copy first.
 - **Password protection on Windows** — SMTP passwords are encrypted with Windows DPAPI on save. On macOS/Linux they are stored in plain text, so keep the data file private (see [SETTINGS.txt](SETTINGS.txt)).
 
@@ -48,8 +49,8 @@ MailForge Pro enforces provider caps, blacklist suppression, and List-Unsubscrib
 
 ## Status and honest limits
 
-- **Version 1.3.0** (10 Dec 2026) — see [CHANGELOG-v1.3.txt](CHANGELOG-v1.3.txt) for the full history from v1.0.0.
-- Single file, 1,959 lines, Python standard library only.
+- **Version 1.4.0** (11 Dec 2026) — see [CHANGELOG-v1.4.txt](CHANGELOG-v1.4.txt); earlier history in [CHANGELOG-v1.3.txt](CHANGELOG-v1.3.txt). 36 unit tests run in CI on Ubuntu/Windows × Python 3.9/3.12.
+- Single file, 2,878 lines, Python standard library only.
 - Not yet verified on a real Windows PC in this build: a live SMTP send and the DPAPI encrypt/decrypt round-trip. Test both — test connection, a test email to yourself, and check saved passwords in `mailforge_data.json` start with `DPAPI:` — before any large campaign.
 
 ## Licence

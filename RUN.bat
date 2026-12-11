@@ -1,5 +1,5 @@
 @echo off
-title MailForge Pro v1.3 - Tetra Technology
+title MailForge Pro v1.4 - Tetra Technology
 cd /d "%~dp0"
 py mailforge-pro.py
 if errorlevel 1 (
