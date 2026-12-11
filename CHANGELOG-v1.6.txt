@@ -1,0 +1,108 @@
+MailForge Pro - Changelog
+Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
+==========================================================
+
+v1.6.0 (2026-12-12) - send-path integrity, identity/analytics/
+data safety, deliverability & campaign depth, visual/CI polish
+----------------------------------------------------------------
+Implemented from the v1.6 improvement audit (A -> B -> C -> D).
+80 unit tests + ruff (expanded bug-catching subsets) + GUI smoke
+(Ubuntu xvfb and Windows) in CI on Ubuntu/Windows x Python
+3.9/3.12/3.13 (+3.14 Ubuntu). Data schema stays v3; v1.5 data
+loads unchanged (new fields are additive).
+
+A. SEND-PATH INTEGRITY
+- H1: when every server fails BEFORE anything is accepted
+  (auth/refused/DNS), the campaign auto-pauses and the recipient
+  is NOT marked failed.
+- H2: pressing Stop during a per-minute wait (or retry wait) no
+  longer fabricates a failure; explicit stopped state.
+- H3: a scheduled campaign is cleared only after validation and
+  successful start. Blocks keep the schedule, surface a
+  persistent dashboard notice, and retry at most every 5
+  minutes; preflight warnings on auto-start are surfaced, not
+  silently ignored and not an unseen modal.
+- Validation happens before any progress mutation: a typo'd
+  delay after choosing "start over" no longer destroys resume
+  state.
+- Seed/test sends are mutually exclusive with campaigns, close
+  waits for them, seed addresses are de-duplicated, caps are
+  re-checked per send, and seed personalisation uses neutral
+  sample values instead of a real contact's data.
+- Circuit breaker is 3 CONSECUTIVE server-level failures as
+  documented (was: first pre-send error); health history records
+  recipient-level failures too; the worker de-duplicates
+  duplicate host+username servers.
+- validate_data type-checks all v1.5 fields (warm-up, health,
+  auto-disable, settings); capacity estimates use the warm-up
+  effective limit.
+- Suppression is ALWAYS honoured, whatever the legacy blacklist
+  setting says. Domain entries cover subdomains (documented),
+  junk entries like @.com are rejected, import handles headers
+  and quoted multiline CSV, re-import updates reason/source,
+  and Validate list counts domain/subdomain entries.
+
+B. IDENTITY, ANALYTICS & DATA SAFETY
+- Stable campaign ID preserved on save; A/B variant keyed by
+  campaign ID; analytics grouped by ID with current-name label,
+  campaign x variant cross-tab, date-range filter, seed/test
+  rows excluded by default.
+- Migration: campaign list/template references and progress keys
+  follow uniquified names via stored IDs.
+- Retention archive is atomic; a corrupt archive is moved aside,
+  never overwritten; crash replay cannot duplicate rows; pruning
+  only happens after a successful archive. Backups are atomic
+  with 0600 permissions on POSIX; rotation only deletes files
+  MailForge itself created (manifest + content check).
+- Attachments: full SHA-256 folder, recipient-clean filename,
+  typed paths get the same copy + 20 MB refusal, ';' in paths
+  escapable, bytes cached per campaign, orphan report/cleanup
+  dialog, and full-workspace zip export/import including
+  attachments/ (traversal/oversize refused).
+- Template import size/count/type caps; preview shows subject
+  B, footer, attachments, and rendered text for HTML.
+
+C. DELIVERABILITY & CAMPAIGN DEPTH
+- Guided SPF/DKIM/DMARC checklist dialog: generates the exact
+  records to verify for your From domain with provider doc
+  links. No DNS lookup or network code. From-domain vs server
+  alignment warning in preflight.
+- Preflight completion: placeholder scan across ALL sendable
+  contacts with counts, subject B checked, Reply-To/From
+  validity, encoded attachment size (~37% overhead), duplicate
+  attachments de-duplicated, footer quality checks, and a
+  fallback-will-fire notice.
+- ETA honesty: per-domain delay, send window, attachment size
+  and serial rotation (per-minute rates not summed) reflected;
+  domain throttle stamps failures too.
+- Consent source/date contact fields (import, edit, export)
+  with a preflight warning when missing.
+- Dry-run simulation mode: no SMTP connection, no cap use, no
+  progress marking; logs/simulates counts including A/B split.
+- CC/BCC fields, validated, counting per recipient toward caps
+  and provider per-message limits.
+
+D. VISUAL, CI & GITHUB POLISH
+- Unsaved suppression edits survive settings save / F5 /
+  refresh / theme toggle; shortcuts do not fire while typing;
+  mouse wheel scrolls only the hovered canvas; sort indicators
+  with consistent numeric sorting (blanks last).
+- Analytics as a table with date-range filter; preview rendered
+  text for HTML plus footer/attachments/subject B.
+- Ruff expanded to bug-catching B/UP/SIM subsets (findings
+  fixed; style-only SIM102/SIM105 deliberately excluded).
+- CI: Python 3.13/3.14 legs added (3.9/3.12 kept, 3.9 pinned
+  to ubuntu-24.04), Windows GUI smoke, Dependabot, job timeouts
+  + concurrency, changelog filename derived from APP_VERSION.
+- Tag-triggered release automation builds zip + SHA-256 and a
+  DRAFT release only. SECURITY.md, CONTRIBUTING.md, issue/PR
+  templates, social preview asset (docs/social-preview.png),
+  fresh screenshot, README line count corrected.
+
+NOT BUILT (deliberate): open/click tracking (never), IMAP bounce
+processing, DNS auto-verification/lookups (guided checklist
+instead), multi-language UI, background service / cloud sync.
+
+Still unverified on a real Windows PC: live SMTP send and the
+DPAPI encrypt/decrypt round-trip. Test both before a large
+campaign.

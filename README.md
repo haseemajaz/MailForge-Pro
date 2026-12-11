@@ -2,7 +2,7 @@
 
 **A desktop email campaign manager that sends through your own SMTP servers — and enforces each provider's official sending limits.**
 
-MailForge Pro v1.5.0 by **Tetra Technology** is a single-file Python desktop app (Tkinter, standard library only — no pip installs). Add the SMTP servers you own, import your contact lists, personalise templates, and run campaigns with rotation, daily-cap enforcement, pause/resume, and a full send log.
+MailForge Pro v1.6.0 by **Tetra Technology** is a single-file Python desktop app (Tkinter, standard library only — no pip installs). Add the SMTP servers you own, import your contact lists, personalise templates, and run campaigns with rotation, daily-cap enforcement, pause/resume, and a full send log.
 
 > **Copyright © 2026 Tetra Technology.** Licensed under the [Apache License 2.0](LICENSE) — free to use, copy, modify, and distribute under its terms.
 
@@ -13,13 +13,15 @@ MailForge Pro v1.5.0 by **Tetra Technology** is a single-file Python desktop app
 - **Your own SMTP servers, unlimited** — add as many as you own, with rotation, a connection tester, and a live test-email sender.
 - **Official limits enforced** — provider auto-detection fills in the official daily cap, per-minute cap, and max recipients per message (15 provider tiers in [SEND-LIMITS.txt](SEND-LIMITS.txt)). A capped server is skipped, sending rotates to the next server, and a campaign auto-pauses when the whole pool is capped.
 - **Contact lists** — TXT/CSV import, de-duplication, validation, contact editing with tags, tag segments, list merge/export, and country / domain (TLD) filtering, with debounced search.
-- **Suppression centre** — suppress addresses or whole domains (`@example.com`), import/export with reason + source, optional auto-suppress offer for hard bounces (550/551/553).
+- **Suppression centre** — suppress addresses or whole domains (`@example.com`, including subdomains), import/export with reason + source, optional auto-suppress offer for hard bounces (550/551/553). Suppression is **always honoured**, whatever the legacy blacklist setting says.
 - **Templates** — personalisation with `{name}`, `{email}`, `{company}`, `{city}`, `{country}`, any CSV column, and fallbacks like `{name:friend}`; plain-text or HTML; spintax `{Hello|Hi|Hey}`; duplicate/import/export; preview for any contact.
-- **Campaigns** — save/clone/rename, preflight checklist (advisory heuristics, no fake spam score), footer/postal-address block, seed-list tests, scheduling + send window + cap-out auto-resume while the app stays open, attachments (copied to `attachments/`, warn >5 MB, refuse >20 MB), deterministic A/B subject split judged manually, warm-up ramps, per-recipient-domain throttling, server enable/disable with health history and auto-disable on server-level failures, pause / resume / stop, Reply-To + List-Unsubscribe on every message.
-- **Reports** — searchable send log with campaign/template/variant/server attribution, local analytics, colour-coded status, formula-safe CSV export, optional log retention with archive-before-prune.
+- **Campaigns** — save/clone/rename, preflight checklist (advisory heuristics, no fake spam score; placeholder scan across all contacts, encoded attachment size, consent and From-alignment checks), footer/postal-address block, seed-list tests, scheduling + send window + cap-out auto-resume while the app stays open (a schedule is only consumed after successful validation/start), attachments (copied to `attachments/` under a full-hash folder with recipient-clean filenames, warn >5 MB encoded, refuse >20 MB), deterministic A/B subject split judged manually, CC/BCC counting per recipient toward caps, dry-run simulation (no SMTP connection), warm-up ramps, per-recipient-domain throttling, server enable/disable with health history and 3-strike auto-disable, pause / resume / stop, Reply-To + List-Unsubscribe on every message.
+- **Deliverability checklist** — guided SPF/DKIM/DMARC records generated for your From domain with provider documentation links. The app performs **no DNS lookups**; you verify/publish the records at your DNS host.
+- **Consent records** — consent source/date per contact (CSV import, edit, export), with a preflight warning when missing.
+- **Reports** — searchable send log with campaign/template/variant/server attribution, local analytics as a table (campaign by stable ID × variant cross-tab, date-range filter, seed/test excluded by default), colour-coded status, formula-safe CSV export, optional log retention with atomic archive-before-prune.
 - **Settings tab, sorting, shortcuts** — click table headings to sort; Ctrl+1…9 tabs, F5 refresh, Ctrl+T theme, Ctrl+F search. Automatic rotating backups in `backups/` (keep 7).
 - **Light and dark themes** — complete palettes for both, scrollbars everywhere, empty-state guidance, and state-aware buttons.
-- **Local data, backup/restore** — everything lives in `mailforge_data.json` next to the app; Dashboard buttons back it up and restore it with a safety copy first.
+- **Local data, backup/restore** — everything lives in `mailforge_data.json` next to the app; Dashboard buttons back it up and restore it with a safety copy first. Settings adds full-workspace zip export/import (data + `attachments/` together) and an attachment-orphan cleanup dialog. Backups are atomic (0600 on POSIX) and rotation only deletes files MailForge itself created.
 - **Password protection on Windows** — SMTP passwords are encrypted with Windows DPAPI on save. On macOS/Linux they are stored in plain text, so keep the data file private (see [SETTINGS.txt](SETTINGS.txt)).
 
 ## Quick start (Windows)
@@ -51,8 +53,8 @@ MailForge Pro enforces provider caps, blacklist suppression, and List-Unsubscrib
 
 ## Status and honest limits
 
-- **Version 1.5.0** (11 Dec 2026) — see [CHANGELOG-v1.5.txt](CHANGELOG-v1.5.txt); earlier history in [CHANGELOG-v1.4.txt](CHANGELOG-v1.4.txt) and [CHANGELOG-v1.3.txt](CHANGELOG-v1.3.txt). 59 unit tests plus ruff and a GUI smoke test run in CI on Ubuntu/Windows × Python 3.9/3.12.
-- Single file, 4,777 lines, Python standard library only.
+- **Version 1.6.0** (12 Dec 2026) — see [CHANGELOG-v1.6.txt](CHANGELOG-v1.6.txt); earlier history in [CHANGELOG-v1.5.txt](CHANGELOG-v1.5.txt), [CHANGELOG-v1.4.txt](CHANGELOG-v1.4.txt) and [CHANGELOG-v1.3.txt](CHANGELOG-v1.3.txt). 80 unit tests plus ruff (bug-catching subsets) and GUI smoke tests run in CI on Ubuntu/Windows × Python 3.9/3.12/3.13 (+3.14 on Ubuntu). Data schema stays v3; v1.5 data loads unchanged.
+- Single file, 6,255 lines, Python standard library only.
 - Not yet verified on a real Windows PC in this build: a live SMTP send and the DPAPI encrypt/decrypt round-trip. Test both — test connection, a test email to yourself, and check saved passwords in `mailforge_data.json` start with `DPAPI:` — before any large campaign.
 
 ## Licence

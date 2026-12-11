@@ -15,3 +15,5 @@ __pycache__/
 mailforge_data.json.restore.tmp
 backups/
 attachments/
+
+.ruff_cache/

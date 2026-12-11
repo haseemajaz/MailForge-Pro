@@ -8,10 +8,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   compile:
     name: "Compile + unit tests (${{ matrix.os }}, Python ${{ matrix.python-version }})"
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -22,10 +27,16 @@ jobs:
             python-version: "3.9"
           - os: ubuntu-latest
             python-version: "3.12"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: ubuntu-latest
+            python-version: "3.14"
           - os: windows-latest
             python-version: "3.9"
           - os: windows-latest
             python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.13"
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -35,22 +46,31 @@ jobs:
         run: python -m py_compile mailforge-pro.py
       - name: "Run unit tests (headless, no network, no GUI)"
         run: python -m unittest discover -s tests -v
-      - name: "Ruff (syntax, undefined names, lambda capture)"
+      - name: "Ruff (bug-catching subsets, Ubuntu 3.12 leg only)"
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         run: |
           python -m pip install "ruff==0.17.7"
           python -m ruff check mailforge-pro.py tests/
       - name: "GUI smoke (xvfb, Ubuntu 3.12 leg only)"
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq xvfb python3-tk
           xvfb-run -a python3 tests/gui_smoke.py
+      - name: "GUI smoke (Windows desktop session, 3.12 leg only)"
+        if: matrix.os == 'windows-latest' && matrix.python-version == '3.12'
+        run: python tests/gui_smoke.py
       - name: "Check release files are present"
         shell: bash
         run: |
-          for f in README.md LICENSE NOTICE RUN.bat START-HERE.txt README-FIRST-RUN.txt CHANGELOG-v1.3.txt CHANGELOG-v1.4.txt CHANGELOG-v1.5.txt SEND-LIMITS.txt SETTINGS.txt sample-contacts.csv sample-template.txt mailforge_data.example.json screenshot.png; do
+          for f in README.md LICENSE NOTICE RUN.bat START-HERE.txt README-FIRST-RUN.txt SEND-LIMITS.txt SETTINGS.txt sample-contacts.csv sample-template.txt mailforge_data.example.json screenshot.png SECURITY.md CONTRIBUTING.md docs/social-preview.png; do
             test -f "$f" || { echo "missing $f"; exit 1; }
           done
+          # Changelog for the current APP_VERSION must exist; the
+          # filename is derived, never hardcoded per release.
+          ver=$(grep -o 'APP_VERSION = "[^"]*"' mailforge-pro.py | head -1 | cut -d'"' -f2)
+          mm=$(echo "$ver" | cut -d. -f1,2)
+          test -f "CHANGELOG-v${mm}.txt" || { echo "missing CHANGELOG-v${mm}.txt for version $ver"; exit 1; }
       - name: "Check no local data file is tracked"
         shell: bash
         run: |

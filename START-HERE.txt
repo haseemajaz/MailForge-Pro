@@ -1,4 +1,4 @@
-MailForge Pro v1.5.0 by Tetra Technology
+MailForge Pro v1.6.0 by Tetra Technology
 =========================================
 Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
 
@@ -8,11 +8,14 @@ app from inside the zip.
 
 WHAT IS INSIDE
 --------------
-mailforge-pro.py        The app itself (v1.5.0, 4,777 lines)
+mailforge-pro.py        The app itself (v1.6.0, 6,255 lines)
                         Python 3.9+, standard library only, no pip installs.
                         Sends for REAL via your own SMTP servers.
 RUN.bat                 Windows launcher - double-click this to start.
 README-FIRST-RUN.txt    First-run guide: Python, App Passwords, test send.
+CHANGELOG-v1.6.txt      What changed in v1.6 (send-path integrity,
+                        identity/analytics/data safety, deliverability,
+                        visual/CI polish).
 CHANGELOG-v1.5.txt      What changed in v1.5 (integrity, send safely,
                         campaign power, data/insight/visual).
 CHANGELOG-v1.4.txt      What changed in v1.4 (safety, engine, data, visuals).

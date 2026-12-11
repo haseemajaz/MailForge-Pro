@@ -31,11 +31,16 @@ Features
   {country} plus any CSV column, plain-text or HTML, spintax {a|b|c}
 - Campaigns: saved/clone/rename, delay, batch pause, preflight
   checklist, scheduling + send window while the app is open,
-  attachments, A/B subject split, pause / resume / stop
-- Suppression centre (addresses + whole domains, import/export
-  with reason/source), footer/postal block, seed-list tests
-- Local analytics by campaign/template/variant/server (no
-  tracking pixels, no open/click tracking, by design)
+  attachments, A/B subject split, CC/BCC (cap-counted), dry-run
+  simulation, pause / resume / stop
+- Suppression centre (addresses + whole domains incl.
+  subdomains, import/export with reason/source, ALWAYS
+  honoured), footer/postal block, seed-list tests, consent
+  source/date fields, guided SPF/DKIM/DMARC checklist (no DNS
+  lookups), full-workspace zip export/import with attachments
+- Local analytics by campaign (stable ID) x variant, template
+  and server, with date-range filter (no tracking pixels, no
+  open/click tracking, by design)
 - Reports: export results to CSV (opens in Excel)
 - Everything is stored locally in mailforge_data.json next to this file
 
@@ -90,7 +95,7 @@ except Exception:  # headless test/CI environments without Tk
 APP_NAME = "MailForge Pro"
 APP_COPYRIGHT = "Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0."
 APP_OWNER = "Tetra Technology"
-APP_VERSION = "1.5.0"  # v1.5: integrity, send safely, campaign power, data/insight/visual
+APP_VERSION = "1.6.0"  # v1.6: send-path integrity, identity/analytics/data safety, deliverability, visual/CI polish
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.path.join(BASE_DIR, "mailforge_data.json")
 LEGACY_DATA_FILE = os.path.join(BASE_DIR, "atlas_data.json")  # pre-rename name, migrated on load (T1)
@@ -276,7 +281,7 @@ def find_unknown_placeholders(text, contact):
         if new == expanded:
             break
         expanded = new
-    known = {str(k).lower() for k in (contact or {}).keys()}
+    known = {str(k).lower() for k in (contact or {})}
     found = re.findall(r"\{([a-zA-Z0-9_]+)(?::[^{}]*)?\}", expanded)
     return sorted({f for f in found if f.lower() not in known})
 
@@ -328,7 +333,7 @@ def parse_int_field(text, label, allow_blank=False, minimum=None,
     try:
         value = int(raw, 10)
     except ValueError:
-        raise ValueError(f"{label} must be a whole number, got {raw!r}.")
+        raise ValueError(f"{label} must be a whole number, got {raw!r}.") from None
     if minimum is not None and value < minimum:
         raise ValueError(f"{label} must be at least {minimum}.")
     if maximum is not None and value > maximum:
@@ -345,7 +350,7 @@ def parse_float_field(text, label, allow_blank=False, minimum=None,
     try:
         value = float(raw)
     except ValueError:
-        raise ValueError(f"{label} must be a number, got {raw!r}.")
+        raise ValueError(f"{label} must be a number, got {raw!r}.") from None
     if not math.isfinite(value):
         raise ValueError(f"{label} must be a finite number.")
     if minimum is not None and value < minimum:
@@ -698,7 +703,7 @@ def acquire_single_instance(lock_path=None):
     Best-effort: if locking is unavailable, returns a handle."""
     path = lock_path or (DATA_FILE + ".lock")
     try:
-        handle = open(path, "a+")
+        handle = open(path, "a+")  # noqa: SIM115 - lock held for process life
     except Exception:
         return None
     try:
@@ -1234,11 +1239,11 @@ def preflight_checks(lst, tpl, servers, sendable, n_suppressed=0,
         if unknown:
             checks.append(("warn", "Unknown placeholders left as-is: "
                            + ", ".join(
-                               "{%s} for %d contact(s)" % (k, v)
+                               f"{{{k}}} for {v} contact(s)"
                                for k, v in sorted(unknown.items()))))
         if fallback:
             checks.append(("ok", "Fallback will fire: " + ", ".join(
-                "{%s:...} for %d contact(s)" % (k, v)
+                f"{{{k}:...}} for {v} contact(s)"
                 for k, v in sorted(fallback.items()))))
         for label, subject in (("Subject", tpl.get("subject", "")),
                                ("Subject B", subject_b or "")):
@@ -2058,9 +2063,8 @@ def is_blocked_recipient(email, blacklist, suppression_meta,
     meta_entries = set((suppression_meta or {}).keys())
     if suppression_match(email, meta_entries):
         return True
-    if skip_blacklist and suppression_match(email, set(blacklist or [])):
-        return True
-    return False
+    return bool(skip_blacklist and suppression_match(
+        email, set(blacklist or [])))
 
 def parse_address_list(text, label="Address"):
     """CC/BCC field: comma/semicolon separated, validated,
@@ -2698,6 +2702,13 @@ class App(tk.Tk if tk is not None else object):
                       background=[("active", c["selected"]),
                                   ("disabled", c["bg"])],
                       foreground=[("disabled", c["muted"])])
+            style.configure("Compact.TButton", background=c["surface"],
+                            foreground=c["fg"], bordercolor=c["border"],
+                            padding=(4, 4))
+            style.map("Compact.TButton",
+                      background=[("active", c["selected"]),
+                                  ("disabled", c["bg"])],
+                      foreground=[("disabled", c["muted"])])
             style.configure("Primary.TButton", background=c["accent"],
                             foreground=c["accent_fg"],
                             font=("TkDefaultFont", 10, "bold"), padding=(10, 5))
@@ -2834,6 +2845,7 @@ class App(tk.Tk if tk is not None else object):
         frame = ttk.Frame(parent)
         tree = ttk.Treeview(frame, columns=[c[0] for c in columns],
                             show="headings", height=12)
+        tree._sort_titles = {c[0]: c[1] for c in columns}
         for key, title, width, anchor, stretch in columns:
             tree.heading(key, text=title,
                          command=lambda k=key, t=tree:
@@ -2871,25 +2883,62 @@ class App(tk.Tk if tk is not None else object):
         canvas.bind("<Configure>", lambda e: canvas.itemconfigure(
             win, width=e.width))
         def _wheel(event):
-            canvas.yview_scroll(int(-event.delta / 120) or
-                                (-1 if event.delta > 0 else 1), "units")
-        canvas.bind_all("<MouseWheel>", _wheel, add="+")
+            # Linux Button-4/5 carry no delta; Windows/macOS do.
+            if getattr(event, "num", None) == 4:
+                canvas.yview_scroll(-1, "units")
+            elif getattr(event, "num", None) == 5:
+                canvas.yview_scroll(1, "units")
+            else:
+                canvas.yview_scroll(int(-event.delta / 120) or
+                                    (-1 if event.delta > 0 else 1),
+                                    "units")
+        # Bind globally ONLY while this canvas is hovered, so the
+        # wheel scrolls one canvas, not every tab/dialog (M13).
+        def _enter(_event):
+            canvas.bind_all("<MouseWheel>", _wheel)
+            canvas.bind_all("<Button-4>", _wheel)
+            canvas.bind_all("<Button-5>", _wheel)
+        def _leave(_event):
+            canvas.unbind_all("<MouseWheel>")
+            canvas.unbind_all("<Button-4>")
+            canvas.unbind_all("<Button-5>")
+        canvas.bind("<Enter>", _enter, add="+")
+        canvas.bind("<Leave>", _leave, add="+")
+        inner.bind("<Enter>", _enter, add="+")
         return inner
 
     def _sort_tree(self, tree, key):
-        rows = [(tree.set(iid, key), iid) for iid in tree.get_children("")]
-        def sort_key(item):
-            value = item[0]
+        """Sort with a visible indicator; numbers sort numerically,
+        blanks/'-' always last in either direction (v1.6 M13)."""
+        rows = [(tree.set(iid, key), iid)
+                for iid in tree.get_children("")]
+        def numeric(value):
+            text = str(value).strip().replace(",", "").rstrip("%")
+            if text in ("", "-", "—"):
+                return None
             try:
-                return (0, float(str(value).replace(",", "")))
+                return float(text)
             except ValueError:
-                return (1, str(value).lower())
+                return None
+        present = [r for r in rows if str(r[0]).strip()
+                   not in ("", "-", "—")]
+        missing = [r for r in rows if str(r[0]).strip()
+                   in ("", "-", "—")]
         reverse = getattr(tree, "_sort_reverse", {}).get(key, False)
-        rows.sort(key=sort_key, reverse=reverse)
+        if present and all(numeric(v) is not None for v, _i in present):
+            present.sort(key=lambda item: numeric(item[0]),
+                         reverse=reverse)
+        else:
+            present.sort(key=lambda item: str(item[0]).lower(),
+                         reverse=reverse)
         if not hasattr(tree, "_sort_reverse"):
             tree._sort_reverse = {}
         tree._sort_reverse[key] = not reverse
-        for index, (_value, iid) in enumerate(rows):
+        titles = getattr(tree, "_sort_titles", {})
+        for col, title in titles.items():
+            tree.heading(col, text=title + (
+                (" ▼" if reverse else " ▲") if col == key else ""))
+        for index, (_value, iid) in enumerate(present + missing):
             tree.move(iid, "", index)
 
     def _debounce(self, attr, fn, delay_ms=250):
@@ -4125,11 +4174,21 @@ class App(tk.Tk if tk is not None else object):
         self.black_count = ttk.Label(bar, text="", style="Muted.TLabel")
         self.black_count.pack(side="left", padx=12)
 
-    def _refresh_blacklist(self):
-        if not hasattr(self, "black_text"):
+    def _refresh_blacklist(self, force=False):
+        if self.__dict__.get("black_text") is None:
             return
-        self.black_text.delete("1.0", "end")
-        self.black_text.insert("1.0", "\n".join(self.store.data["blacklist"]))
+        stored = "\n".join(self.store.data["blacklist"])
+        current = self.black_text.get("1.0", "end-1c")
+        # Preserve unsaved edits across refresh/F5/settings save/
+        # theme toggle (v1.6 M13): only overwrite when the widget
+        # still shows the last stored rendering, or forced after
+        # an explicit save/import.
+        if force or getattr(self, "_black_rendered", None) is None \
+                or current == self._black_rendered \
+                or current == stored:
+            self.black_text.delete("1.0", "end")
+            self.black_text.insert("1.0", stored)
+            self._black_rendered = stored
         if hasattr(self, "black_count"):
             n = len(self.store.data["blacklist"])
             self.black_count.config(
@@ -4157,7 +4216,10 @@ class App(tk.Tk if tk is not None else object):
         self.store.data["suppression"] = {
             k: v for k, v in self.store.data.get(
                 "suppression", {}).items() if k in keep}
-        self.store.save(); self.refresh_all()
+        self.store.save()
+        self._black_rendered = None
+        self.refresh_all()
+        self._refresh_blacklist(force=True)
         messagebox.showinfo(
             APP_NAME, f"Suppression list saved ({len(entries)} entries"
             + (f", {invalid} invalid line(s) ignored" if invalid else "")
@@ -4183,7 +4245,10 @@ class App(tk.Tk if tk is not None else object):
             added += add_suppression(
                 self.store.data, [entry],
                 reason=reason or file_reason, source=source)
-        self.store.save(); self.refresh_all()
+        self.store.save()
+        self._black_rendered = None
+        self.refresh_all()
+        self._refresh_blacklist(force=True)
         messagebox.showinfo(
             APP_NAME, f"Imported {added} new suppression entr(ies) "
             f"({len(rows)} in file).")
@@ -4271,30 +4336,30 @@ class App(tk.Tk if tk is not None else object):
         self.capacity_label = self._wrap_label(parent, "")
         self.capacity_label.pack(anchor="w", fill="x")
         bar = self._send_bar
-        ttk.Button(bar, text="Capacity",
+        ttk.Button(bar, text="Capacity", style="Compact.TButton",
                    command=self._check_capacity).pack(side="left")
-        ttk.Button(bar, text="Preflight",
-                   command=self._show_preflight).pack(side="left", padx=6)
-        ttk.Button(bar, text="Seed test…",
+        ttk.Button(bar, text="Preflight", style="Compact.TButton",
+                   command=self._show_preflight).pack(side="left", padx=3)
+        ttk.Button(bar, text="Seed…", style="Compact.TButton",
                    command=self._seed_test).pack(side="left")
-        ttk.Button(bar, text="DNS checklist",
+        ttk.Button(bar, text="DNS…", style="Compact.TButton",
                    command=self._show_dns_checklist).pack(
-                       side="left", padx=6)
-        ttk.Button(bar, text="Save",
-                   command=self._save_campaign).pack(side="left", padx=6)
+                       side="left", padx=3)
+        ttk.Button(bar, text="Save", style="Compact.TButton",
+                   command=self._save_campaign).pack(side="left", padx=3)
         start_btn = ttk.Button(bar, text="START SENDING",
                                style="Primary.TButton", underline=0,
                                command=self._start_send)
-        start_btn.pack(side="left", padx=6)
+        start_btn.pack(side="left", padx=3)
         self._state_buttons["send_start"] = start_btn
         self._tooltip(start_btn, "Start sending this campaign now")
-        pause_btn = ttk.Button(bar, text="Pause",
+        pause_btn = ttk.Button(bar, text="Pause", style="Compact.TButton",
                                command=self._pause_send)
         pause_btn.pack(side="left")
         self._state_buttons["send_pause"] = pause_btn
         stop_btn = ttk.Button(bar, text="Stop", style="Danger.TButton",
                               command=self._stop_send)
-        stop_btn.pack(side="left", padx=6)
+        stop_btn.pack(side="left", padx=3)
         self._state_buttons["send_stop"] = stop_btn
         self.progress = ttk.Progressbar(parent, mode="determinate")
         self.progress.pack(fill="x", pady=4)
@@ -4594,7 +4659,7 @@ class App(tk.Tk if tk is not None else object):
                              server.get("host", ""))
         dlg = tk.Toplevel(self); dlg.title("DNS checklist")
         dlg.configure(background=self._palette["bg"])
-        body = tk.Text(dlg, width=80, height=30, wrap="word")
+        body = tk.Text(dlg, width=78, height=24, wrap="word")
         body.pack(fill="both", expand=True, padx=8, pady=8)
         self._register_text(body)
         body.insert("1.0", text)
@@ -5085,9 +5150,7 @@ class App(tk.Tk if tk is not None else object):
         resume_emails = set()
         start_over = False
         if already or failed_before:
-            if auto:
-                resume_emails = {e.lower() for e in already}
-            elif messagebox.askyesno(
+            if auto or messagebox.askyesno(
                     APP_NAME,
                     f"This campaign (same name, list and template) "
                     f"already sent to {len(already)} contact(s)"
@@ -5635,22 +5698,42 @@ class App(tk.Tk if tk is not None else object):
         self._apply_theme(); self.refresh_all()
         messagebox.showinfo(APP_NAME, "Settings saved.")
 
+    def _typing_in_field(self):
+        try:
+            widget = self.focus_get()
+        except Exception:
+            return False
+        if widget is None:
+            return False
+        return widget.winfo_class() in (
+            "Entry", "TEntry", "Text", "TCombobox", "TSpinbox",
+            "Spinbox")
+
     def _bind_shortcuts(self):
         tabs = [self.tab_dash, self.tab_smtp, self.tab_contacts,
                 self.tab_templates, self.tab_send, self.tab_limits,
                 self.tab_black, self.tab_reports, self.tab_settings]
+        def guarded(fn):
+            def handler(event):
+                # Ctrl+T / Ctrl+1..9 / F5 must not fire while the
+                # user is typing in a text field (v1.6 M13).
+                if self._typing_in_field():
+                    return None
+                return fn(event)
+            return handler
         for i, tab in enumerate(tabs):
             self.bind_all(f"<Control-Key-{i + 1}>",
-                          lambda e, t=tab: self.nb.select(t))
-        self.bind_all("<F5>", lambda e: self.refresh_all())
-        self.bind_all("<Control-t>", lambda e: self._toggle_theme())
+                          guarded(lambda e, t=tab: self.nb.select(t)))
+        self.bind_all("<F5>", guarded(lambda e: self.refresh_all()))
+        self.bind_all("<Control-t>",
+                      guarded(lambda e: self._toggle_theme()))
         def focus_search(_event):
             current = self.nb.select()
             if current == str(self.tab_contacts):
                 self.contact_search.focus_set()
             elif current == str(self.tab_reports):
                 self.log_search.focus_set()
-        self.bind_all("<Control-f>", focus_search)
+        self.bind_all("<Control-f>", guarded(focus_search))
 
     # ---------------- Send Limits tab ------------------------------
     def _limits_tab(self):
@@ -5759,29 +5842,78 @@ class App(tk.Tk if tk is not None else object):
                 if not _rows else self.log_empty.pack_forget()
 
     def _show_analytics(self):
-        stats = log_analytics(self.store.data["log"])
-        lines = ["Local analytics (from your send log only — no "
-                 "tracking).", "",
-                 f"Total: {stats['total']['sent']} sent, "
-                 f"{stats['total']['failed']} failed, "
-                 f"{stats['total']['skipped']} skipped"]
-        for title, group in (("By campaign", "by_campaign"),
-                             ("By template", "by_template"),
-                             ("By A/B variant (judge manually)",
-                              "by_variant"),
-                             ("By server", "by_server")):
-            lines += ["", title + ":"]
-            for key in sorted(stats[group]):
-                b = stats[group][key]
-                lines.append(f"  {key}: {b['sent']} sent, "
-                             f"{b['failed']} failed, "
-                             f"{b['skipped']} skipped")
+        """Analytics as a table (v1.6 D): campaign (by stable id,
+        current name as label) x variant cross-tab, template,
+        server; inclusive date-range filter; seed/test excluded
+        unless ticked."""
         dlg = tk.Toplevel(self); dlg.title("Analytics")
         dlg.configure(background=self._palette["bg"])
-        body = tk.Text(dlg, width=72, height=24, wrap="word")
-        body.pack(fill="both", expand=True, padx=8, pady=8)
-        self._register_text(body)
-        body.insert("1.0", "\n".join(lines)); body.config(state="disabled")
+        ttk.Label(dlg, padding=8, wraplength=760, text=(
+            "Local analytics from your send log only — no tracking "
+            "pixels, no open/click tracking. Campaigns are grouped "
+            "by stable ID, so renames do not split history. "
+            "A/B winner judging is manual.")).pack(anchor="w")
+        controls = ttk.Frame(dlg); controls.pack(fill="x", padx=8)
+        ttk.Label(controls, text="From (YYYY-MM-DD):").pack(side="left")
+        from_var = tk.StringVar()
+        ttk.Entry(controls, textvariable=from_var, width=12).pack(
+            side="left", padx=4)
+        ttk.Label(controls, text="To:").pack(side="left")
+        to_var = tk.StringVar()
+        ttk.Entry(controls, textvariable=to_var, width=12).pack(
+            side="left", padx=4)
+        seed_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(controls, text="Include seed/test",
+                        variable=seed_var).pack(side="left", padx=8)
+        frame, tree = self._make_tree(dlg, [
+            ("group", "Group", 170, "w", True),
+            ("name", "Name", 240, "w", True),
+            ("sent", "Sent", 70, "e", False),
+            ("failed", "Failed", 70, "e", False),
+            ("skipped", "Skipped", 80, "e", False),
+            ("rate", "Sent %", 70, "e", False)])
+        frame.pack(fill="both", expand=True, padx=8, pady=8)
+        total_label = ttk.Label(dlg, text="", style="Heading.TLabel")
+        total_label.pack(anchor="w", padx=8)
+        def refill():
+            names = {c.get("id", ""): c.get("name", "")
+                     for c in self.store.data.get("campaigns", [])}
+            stats = log_analytics(
+                self.store.data["log"],
+                date_from=from_var.get().strip(),
+                date_to=to_var.get().strip(),
+                include_seed_test=bool(seed_var.get()),
+                campaign_names=names)
+            tree.delete(*tree.get_children())
+            total = stats["total"]
+            total_label.config(text=(
+                f"Total: {total['sent']} sent, {total['failed']} "
+                f"failed, {total['skipped']} skipped"))
+            rows = []
+            for title, group in (
+                    ("Campaign", "by_campaign"),
+                    ("Campaign × variant", "by_campaign_variant"),
+                    ("Template", "by_template"),
+                    ("A/B variant", "by_variant"),
+                    ("Server", "by_server")):
+                for key in sorted(stats[group],
+                                  key=lambda k: str(
+                                      stats[group][k].get("label", k))):
+                    b = stats[group][key]
+                    label = b.get("label", key)
+                    if group == "by_campaign_variant":
+                        label = f"{label} — variant {b.get('variant','')}"
+                    denom = b["sent"] + b["failed"]
+                    rate = (f"{100.0 * b['sent'] / denom:.0f}%"
+                            if denom else "-")
+                    rows.append((title, label, b["sent"], b["failed"],
+                                 b["skipped"], rate))
+            for i, row in enumerate(rows):
+                tree.insert("", "end", tags=(
+                    "odd" if i % 2 else "even",), values=row)
+        ttk.Button(controls, text="Apply", style="Primary.TButton",
+                   command=refill).pack(side="left", padx=6)
+        refill()
         ttk.Button(dlg, text="Close", style="Primary.TButton",
                    command=dlg.destroy).pack(pady=6)
         self._setup_dialog(dlg)
