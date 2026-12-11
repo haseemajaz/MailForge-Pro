@@ -29,9 +29,13 @@ Features
   blacklist suppression and country / domain (TLD) filtering
 - Templates with personalisation: {name} {email} {company} {city}
   {country} plus any CSV column, plain-text or HTML, spintax {a|b|c}
-- Campaigns: multiple saved campaigns, custom delay, optional
-  batch pause (pause after every N sends), live progress,
-  pause / resume / stop, full send log
+- Campaigns: saved/clone/rename, delay, batch pause, preflight
+  checklist, scheduling + send window while the app is open,
+  attachments, A/B subject split, pause / resume / stop
+- Suppression centre (addresses + whole domains, import/export
+  with reason/source), footer/postal block, seed-list tests
+- Local analytics by campaign/template/variant/server (no
+  tracking pixels, no open/click tracking, by design)
 - Reports: export results to CSV (opens in Excel)
 - Everything is stored locally in mailforge_data.json next to this file
 
@@ -84,7 +88,7 @@ except Exception:  # headless test/CI environments without Tk
 APP_NAME = "MailForge Pro"
 APP_COPYRIGHT = "Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0."
 APP_OWNER = "Tetra Technology"
-APP_VERSION = "1.4.0"  # v1.4: safety fixes, send-engine integrity, data safety/import, visual overhaul, first tests
+APP_VERSION = "1.5.0"  # v1.5: integrity, send safely, campaign power, data/insight/visual
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.path.join(BASE_DIR, "mailforge_data.json")
 LEGACY_DATA_FILE = os.path.join(BASE_DIR, "atlas_data.json")  # pre-rename name, migrated on load (T1)
@@ -1142,6 +1146,94 @@ def copy_attachment(path, dest_dir=None):
         shutil.copyfile(path, dest)
     return dest
 
+def prune_log(data, retention_days, today=None):
+    """Remove log rows older than retention_days (0 = keep all).
+    Returns removed rows (caller archives them first)."""
+    if not retention_days or int(retention_days) <= 0:
+        return []
+    cutoff = (today or date.today()).toordinal() - int(retention_days)
+    kept, removed = [], []
+    for row in data.get("log", []):
+        try:
+            row_day = date.fromisoformat(str(row.get("time", ""))[:10])
+            old = row_day.toordinal() < cutoff
+        except ValueError:
+            old = False
+        (removed if old else kept).append(row)
+    data["log"] = kept
+    return removed
+
+def prune_old_counts(data, today=None):
+    """Drop daily counters >90 days and monthly >13 months."""
+    today = today or date.today()
+    daily = data.get("daily_counts", {})
+    for period in list(daily):
+        try:
+            if (today - date.fromisoformat(period)).days > 90:
+                del daily[period]
+        except ValueError:
+            del daily[period]
+    monthly = data.get("monthly_counts", {})
+    for period in list(monthly):
+        try:
+            year, month = int(period[:4]), int(period[5:7])
+            if (today.year - year) * 12 + today.month - month > 13:
+                del monthly[period]
+        except (ValueError, IndexError):
+            del monthly[period]
+
+def rotate_backups(data_file=None, keep=7, backup_dir=None):
+    """Copy the data file into backups/ once per day, keeping the
+    newest `keep` copies. Returns path or None."""
+    data_file = data_file or DATA_FILE
+    if not os.path.exists(data_file):
+        return None
+    backup_dir = backup_dir or os.path.join(
+        os.path.dirname(os.path.abspath(data_file)), "backups")
+    os.makedirs(backup_dir, exist_ok=True)
+    dest = os.path.join(
+        backup_dir, f"mailforge-backup-{date.today().isoformat()}.json")
+    if not os.path.exists(dest):
+        import shutil
+        shutil.copyfile(data_file, dest)
+    backups = sorted(
+        (os.path.join(backup_dir, f) for f in os.listdir(backup_dir)
+         if f.startswith("mailforge-backup-") and f.endswith(".json")),
+        reverse=True)
+    for old in backups[keep:]:
+        try:
+            os.remove(old)
+        except OSError:
+            pass
+    return dest
+
+def merge_contacts(existing, incoming):
+    """Merge contact lists deduped by email; existing wins.
+    Returns (merged, added_count)."""
+    seen = {str(c.get("email", "")).lower() for c in existing}
+    merged = list(existing); added = 0
+    for contact in incoming:
+        email = str(contact.get("email", "")).lower()
+        if email and email not in seen:
+            seen.add(email); merged.append(contact); added += 1
+    return merged, added
+
+def segment_contacts(contacts, tag="", country="", domain=""):
+    """Filter contacts into a segment by tag/country/domain."""
+    out = []
+    for c in contacts:
+        tags = {t.strip().lower() for t in
+                str(c.get("tags", "")).split(",") if t.strip()}
+        if tag and tag.strip().lower() not in tags:
+            continue
+        if country and str(c.get("country", "")).lower() != country.lower():
+            continue
+        if domain and not str(c.get("email", "")).lower().endswith(
+                domain.lower().lstrip("@")):
+            continue
+        out.append(c)
+    return out
+
 def dedupe_servers(servers, counter_key):
     """Enabled servers with duplicate host+username counted once
     (they share one cap counter)."""
@@ -1428,6 +1520,7 @@ class App(tk.Tk if tk is not None else object):
         self.geometry("1080x720")
         self.minsize(900, 600)
         self.store = Store()
+        self._startup_maintenance()
         self._text_widgets = []
         self._trees = []
         self._wrap_labels = []
@@ -1447,6 +1540,35 @@ class App(tk.Tk if tk is not None else object):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(5000, self._periodic_flush)
         self.after(30000, self._schedule_check)
+
+    def _startup_maintenance(self):
+        settings = self.store.data.get("settings", {})
+        try:
+            if settings.get("auto_backup", True):
+                rotate_backups()
+            removed = prune_log(
+                self.store.data,
+                int(settings.get("log_retention_days") or 0))
+            if removed:
+                # Archive before pruning — never silently delete.
+                archive_dir = os.path.join(BASE_DIR, "backups")
+                os.makedirs(archive_dir, exist_ok=True)
+                archive = os.path.join(
+                    archive_dir,
+                    f"log-archive-{date.today().isoformat()}.json")
+                existing = []
+                if os.path.exists(archive):
+                    try:
+                        with open(archive, encoding="utf-8") as fh:
+                            existing = json.load(fh)
+                    except Exception:
+                        existing = []
+                with open(archive, "w", encoding="utf-8") as fh:
+                    json.dump(existing + removed, fh, indent=1)
+                self.store.save()
+            prune_old_counts(self.store.data)
+        except Exception:
+            pass
 
     def _periodic_flush(self):
         # Time-based flush even between sends (v1.5 A): pending
@@ -1567,17 +1689,20 @@ class App(tk.Tk if tk is not None else object):
         self.tab_limits = ttk.Frame(self.nb, padding=10)
         self.tab_black = ttk.Frame(self.nb, padding=10)
         self.tab_reports = ttk.Frame(self.nb, padding=10)
+        self.tab_settings = ttk.Frame(self.nb, padding=10)
         for tab, label in [
-                (self.tab_dash, "Dashboard"), (self.tab_smtp, "SMTP Servers"),
+                (self.tab_dash, "Dashboard"), (self.tab_smtp, "SMTP"),
                 (self.tab_contacts, "Contacts"), (self.tab_templates, "Templates"),
-                (self.tab_send, "Campaigns / Send"),
-                (self.tab_limits, "Send Limits"),
+                (self.tab_send, "Campaigns"),
+                (self.tab_limits, "Limits"),
                 (self.tab_black, "Suppression"),
-                (self.tab_reports, "Reports / Log")]:
+                (self.tab_reports, "Reports"),
+                (self.tab_settings, "Settings")]:
             self.nb.add(tab, text=label)
         self._dashboard_tab(); self._smtp_tab(); self._contacts_tab()
         self._templates_tab(); self._send_tab(); self._limits_tab()
-        self._blacklist_tab(); self._reports_tab()
+        self._blacklist_tab(); self._reports_tab(); self._settings_tab()
+        self._bind_shortcuts()
 
     # ---------------- v1.3: theme, About, backup / restore --------
     PALETTES = {
@@ -1690,6 +1815,28 @@ class App(tk.Tk if tk is not None else object):
                 style.configure(name, background=c["bg"], foreground=c["fg"])
             style.configure("TSeparator", background=c["border"])
             self.configure(background=c["bg"])
+            for pattern, value in (
+                    ("*Listbox.background", c["field"]),
+                    ("*Listbox.foreground", c["fg"]),
+                    ("*Listbox.selectBackground", c["selected"]),
+                    ("*Listbox.selectForeground", c["selected_fg"]),
+                    ("*TCombobox*Listbox.background", c["field"]),
+                    ("*TCombobox*Listbox.foreground", c["fg"]),
+                    ("*TCombobox*Listbox.selectBackground", c["selected"]),
+                    ("*TCombobox*Listbox.selectForeground",
+                     c["selected_fg"]),
+                    ("*Entry.background", c["field"]),
+                    ("*Entry.foreground", c["fg"]),
+                    ("*Text.background", c["field"]),
+                    ("*Text.foreground", c["fg"]),
+                    ("*Menu.background", c["bg"]),
+                    ("*Menu.foreground", c["fg"]),
+                    ("*Menu.activeBackground", c["selected"]),
+                    ("*Menu.activeForeground", c["selected_fg"])):
+                try:
+                    self.option_add(pattern, value)
+                except Exception:
+                    pass
             for menu in (getattr(self, "_menubar", None),
                          getattr(self, "_help_menu", None)):
                 if menu is not None:
@@ -1700,6 +1847,11 @@ class App(tk.Tk if tk is not None else object):
                                        activeforeground=c["selected_fg"])
                     except Exception:
                         pass
+            for canvas in getattr(self, "_canvases", []):
+                try:
+                    canvas.configure(background=c["bg"])
+                except Exception:
+                    pass
             for w in getattr(self, "_text_widgets", []):
                 try:
                     w.configure(background=c["field"], foreground=c["fg"],
@@ -1749,8 +1901,10 @@ class App(tk.Tk if tk is not None else object):
         tree = ttk.Treeview(frame, columns=[c[0] for c in columns],
                             show="headings", height=12)
         for key, title, width, anchor, stretch in columns:
-            tree.heading(key, text=title)
-            tree.column(key, width=width, minwidth=50, anchor=anchor,
+            tree.heading(key, text=title,
+                         command=lambda k=key, t=tree:
+                         self._sort_tree(t, k))
+            tree.column(key, width=width, minwidth=30, anchor=anchor,
                         stretch=stretch)
         ybar = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
         xbar = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
@@ -1768,6 +1922,9 @@ class App(tk.Tk if tk is not None else object):
         """Canvas-scrolled inner frame so tabs fit 900x600 (V1/V2)."""
         canvas = tk.Canvas(parent, highlightthickness=0,
                            background=self._palette["bg"])
+        if not hasattr(self, "_canvases"):
+            self._canvases = []
+        self._canvases.append(canvas)
         ybar = ttk.Scrollbar(parent, orient="vertical",
                              command=canvas.yview)
         canvas.configure(yscrollcommand=ybar.set)
@@ -1784,6 +1941,31 @@ class App(tk.Tk if tk is not None else object):
                                 (-1 if event.delta > 0 else 1), "units")
         canvas.bind_all("<MouseWheel>", _wheel, add="+")
         return inner
+
+    def _sort_tree(self, tree, key):
+        rows = [(tree.set(iid, key), iid) for iid in tree.get_children("")]
+        def sort_key(item):
+            value = item[0]
+            try:
+                return (0, float(str(value).replace(",", "")))
+            except ValueError:
+                return (1, str(value).lower())
+        reverse = getattr(tree, "_sort_reverse", {}).get(key, False)
+        rows.sort(key=sort_key, reverse=reverse)
+        if not hasattr(tree, "_sort_reverse"):
+            tree._sort_reverse = {}
+        tree._sort_reverse[key] = not reverse
+        for index, (_value, iid) in enumerate(rows):
+            tree.move(iid, "", index)
+
+    def _debounce(self, attr, fn, delay_ms=250):
+        job = getattr(self, attr, None)
+        if job:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+        setattr(self, attr, self.after(delay_ms, fn))
 
     def _wrap_label(self, parent, text, style=None):
         """Label whose wraplength follows the window width (V8)."""
@@ -1832,10 +2014,35 @@ class App(tk.Tk if tk is not None else object):
     def _toggle_theme(self):
         cur = (self.store.data.get("settings", {}) or {}).get("theme", "Light")
         new = "Dark" if cur == "Light" else "Light"
+        # Preserve unsaved suppression edits + selections (visual V):
+        # refresh_all() rebuilds trees/text from stored data.
+        black_text = (self.black_text.get("1.0", "end-1c")
+                      if hasattr(self, "black_text") else None)
+        selections = {}
+        for attr in ("srv_tree", "tpl_tree", "contact_tree", "log_tree"):
+            tree = getattr(self, attr, None)
+            if tree is not None:
+                selections[attr] = tree.selection()
+        list_name = self.list_var.get() if hasattr(self, "list_var") else ""
         self.store.data.setdefault("settings", {})["theme"] = new
         self.store.save()
         self._apply_theme()
         self.refresh_all()
+        if hasattr(self, "_settings_theme"):
+            self._settings_theme.set(new)
+        if black_text is not None:
+            self.black_text.delete("1.0", "end")
+            self.black_text.insert("1.0", black_text)
+        if list_name:
+            self.list_var.set(list_name)
+            self._show_contacts()
+        for attr, sel in selections.items():
+            tree = getattr(self, attr, None)
+            if tree is not None and sel:
+                keep = [iid for iid in sel if tree.exists(iid)]
+                if keep:
+                    tree.selection_set(keep)
+        self._update_button_states()
 
     def _show_about(self):
         messagebox.showinfo(
@@ -1930,7 +2137,14 @@ class App(tk.Tk if tk is not None else object):
         contact = bool(getattr(self, "contact_tree", None)
                        and self.contact_tree.selection())
         set_state("contact_remove", contact and not running)
-        set_state("send_start", not running)
+        configured = bool(
+            [x for x in self.store.data.get("servers", [])
+             if x.get("active", True)]
+            and getattr(self, "camp_list", None)
+            and self.camp_list.get()
+            and getattr(self, "camp_tpl", None)
+            and self.camp_tpl.get())
+        set_state("send_start", configured and not running)
         set_state("send_pause", running)
         set_state("send_stop", running)
 
@@ -1986,7 +2200,7 @@ class App(tk.Tk if tk is not None else object):
             self.dash_stats[key] = val
         self.dash_note = self._wrap_label(
             parent,
-            "How it works: pick a list + template in Campaigns / Send. "
+            "How it works: pick a list + template in Campaigns. "
             "The sender rotates through your servers, skips any server "
             "that has hit its official daily cap, and auto-pauses when "
             "the whole pool is capped.", style="Muted.TLabel")
@@ -2003,7 +2217,7 @@ class App(tk.Tk if tk is not None else object):
                    command=lambda: self.nb.select(self.tab_contacts)).pack(side="left")
         ttk.Button(bar, text="Backup data", command=self._backup_data).pack(side="left", padx=6)
         ttk.Button(bar, text="Restore data", command=self._restore_data).pack(side="left")
-        theme_btn = ttk.Button(bar, text="Light / Dark theme",
+        theme_btn = ttk.Button(bar, text="Light / Dark",
                                command=self._toggle_theme)
         theme_btn.pack(side="left", padx=6)
         self._tooltip(theme_btn, "Switch between light and dark theme")
@@ -2069,8 +2283,9 @@ class App(tk.Tk if tk is not None else object):
                 cap = srv.get("daily_limit")
                 row = ttk.Frame(self.dash_server_bars)
                 row.pack(fill="x", pady=1)
-                row.columnconfigure(0, weight=1)
-                row.columnconfigure(1, weight=2)
+                row.columnconfigure(0, minsize=280)
+                row.columnconfigure(1, weight=1)
+                row.columnconfigure(2, minsize=80)
                 ttk.Label(row, text=f"{srv.get('name','')} "
                           f"({srv.get('provider','')})").grid(
                               row=0, column=0, sticky="w")
@@ -2106,14 +2321,14 @@ class App(tk.Tk if tk is not None else object):
     # ---------------- SMTP servers ---------------------------------
     def _smtp_tab(self):
         frame, self.srv_tree = self._make_tree(self.tab_smtp, [
-            ("name", "Name", 160, "w", True), ("host", "Host", 190, "w", True),
-            ("user", "Username", 200, "w", True),
-            ("provider", "Provider", 160, "w", True),
-            ("cap", "Daily cap", 80, "e", False),
-            ("sent", "Sent today", 80, "e", False),
-            ("left", "Remaining", 80, "e", False),
-            ("enabled", "Enabled", 70, "w", False),
-            ("health", "Health", 170, "w", True)])
+            ("name", "Name", 108, "w", True), ("host", "Host", 138, "w", True),
+            ("user", "Username", 138, "w", True),
+            ("provider", "Provider", 118, "w", True),
+            ("cap", "Cap", 52, "e", False),
+            ("sent", "Sent", 52, "e", False),
+            ("left", "Left", 52, "e", False),
+            ("enabled", "On", 58, "w", False),
+            ("health", "Health", 128, "w", True)])
         frame.pack(fill="both", expand=True)
         self.srv_tree.bind("<<TreeviewSelect>>",
                            lambda e: self._update_button_states())
@@ -2123,15 +2338,16 @@ class App(tk.Tk if tk is not None else object):
                  "SMTP server (Gmail, Outlook, SES, your own…).")
         self.srv_empty.pack(anchor="w", pady=(4, 0))
         bar = ttk.Frame(self.tab_smtp); bar.pack(fill="x", pady=8)
+        self.srv_bar = bar
         ttk.Button(bar, text="Add server", style="Primary.TButton",
                    command=self._add_server).pack(side="left")
         for key, label, cmd in [
                 ("srv_edit", "Edit", self._edit_server),
                 ("srv_delete", "Delete", self._delete_server),
-                ("srv_test", "Test connection", self._test_server),
-                ("srv_test_email", "Send test email", self._test_email),
+                ("srv_test", "Test conn.", self._test_server),
+                ("srv_test_email", "Test email", self._test_email),
                 ("srv_toggle", "Enable/Disable", self._toggle_server),
-                ("srv_health", "Health history", self._server_health)]:
+                ("srv_health", "Health", self._server_health)]:
             btn = ttk.Button(bar, text=label, command=cmd,
                              style="Danger.TButton" if key == "srv_delete"
                              else "TButton")
@@ -2171,7 +2387,8 @@ class App(tk.Tk if tk is not None else object):
                  "ok" if s.get("last_ok") else
                  str(s.get("last_error", ""))[:60] or "—")))
         if hasattr(self, "srv_empty"):
-            self.srv_empty.pack(anchor="w", pady=(4, 0)) \
+            self.srv_empty.pack(anchor="w", pady=(4, 0),
+                                  before=getattr(self, "srv_bar", None)) \
                 if not self.store.data["servers"] else self.srv_empty.pack_forget()
         self._update_button_states()
 
@@ -2330,11 +2547,14 @@ class App(tk.Tk if tk is not None else object):
         self.contact_search_var = tk.StringVar()
         self.contact_search = ttk.Entry(search_row, textvariable=self.contact_search_var, width=40)
         self.contact_search.pack(side="left", padx=6)
-        self.contact_search.bind("<KeyRelease>", lambda e: self._show_contacts())
+        self.contact_search.bind(
+            "<KeyRelease>", lambda e: self._debounce(
+                "_contact_search_job", self._show_contacts))
         frame, self.contact_tree = self._make_tree(self.tab_contacts, [
             ("email", "Email", 280, "w", True), ("name", "Name", 180, "w", True),
-            ("company", "Company", 200, "w", True),
-            ("country", "Country", 130, "w", True)])
+            ("company", "Company", 170, "w", True),
+            ("country", "Country", 110, "w", True),
+            ("tags", "Tags", 150, "w", True)])
         frame.pack(fill="both", expand=True, pady=8)
         self.contact_tree.bind("<<TreeviewSelect>>",
                                lambda e: self._update_button_states())
@@ -2349,6 +2569,12 @@ class App(tk.Tk if tk is not None else object):
         self._state_buttons["contact_remove"] = remove_btn
         ttk.Button(bar, text="Validate list", command=self._validate_list).pack(side="left", padx=6)
         ttk.Button(bar, text="Filter to a new list…", command=self._filter_list).pack(side="left")
+        bar2 = ttk.Frame(self.tab_contacts); bar2.pack(fill="x", pady=(6, 0))
+        for label, cmd in [("Edit contact…", self._edit_contact),
+                           ("Segment by tag…", self._segment_by_tag),
+                           ("Merge list in…", self._merge_list),
+                           ("Export list CSV…", self._export_list)]:
+            ttk.Button(bar2, text=label, command=cmd).pack(side="left", padx=(0, 6))
         self.contact_info = ttk.Label(self.tab_contacts, text="")
         self.contact_info.pack(anchor="w", pady=4)
 
@@ -2386,7 +2612,8 @@ class App(tk.Tk if tk is not None else object):
                 "odd" if len(self.contact_tree.get_children()) % 2 else "even",),
                 values=(
                 c.get("email", ""), c.get("name", ""),
-                c.get("company", ""), c.get("country", "")))
+                c.get("company", ""), c.get("country", ""),
+                c.get("tags", "")))
         total = len(lst.get("contacts", [])) if lst else 0
         shown = f"{len(contacts)} contacts"
         if q:
@@ -2476,6 +2703,113 @@ class App(tk.Tk if tk is not None else object):
                     del lst["contacts"][i]
             self.store.save(); self.refresh_all()
 
+    def _edit_contact(self):
+        if not self._guard_not_sending("edit contacts"):
+            return
+        lst = self._current_list()
+        sel = self.contact_tree.selection()
+        if not lst or not sel:
+            messagebox.showinfo(APP_NAME, "Select a contact first.")
+            return
+        contact = lst["contacts"][int(sel[0])]
+        dlg = tk.Toplevel(self); dlg.title("Edit contact")
+        dlg.configure(background=self._palette["bg"])
+        entries = {}
+        for row, (key, label) in enumerate([
+                ("name", "Name"), ("company", "Company"),
+                ("city", "City"), ("country", "Country"),
+                ("tags", "Tags (comma separated)")]):
+            ttk.Label(dlg, text=label).grid(
+                row=row, column=0, sticky="w", padx=8, pady=3)
+            entry = ttk.Entry(dlg, width=44)
+            entry.insert(0, contact.get(key, ""))
+            entry.grid(row=row, column=1, padx=8, pady=3)
+            entries[key] = entry
+        ttk.Label(dlg, text=f"Email: {contact.get('email','')} "
+                  "(change via remove + add)").grid(
+                      row=5, column=0, columnspan=2, padx=8, pady=4)
+        def save():
+            for key, entry in entries.items():
+                contact[key] = entry.get().strip()
+            self.store.save(); dlg.destroy(); self.refresh_all()
+        bar = ttk.Frame(dlg); bar.grid(row=6, column=0, columnspan=2, pady=8)
+        ttk.Button(bar, text="Save", style="Primary.TButton",
+                   command=save).pack(side="left")
+        ttk.Button(bar, text="Cancel", command=dlg.destroy).pack(
+            side="left", padx=8)
+        self._setup_dialog(dlg, focus=entries["name"], on_save=save)
+
+    def _segment_by_tag(self):
+        if not self._guard_not_sending("create a segment"):
+            return
+        lst = self._current_list()
+        if not lst:
+            return
+        tag = simpledialog.askstring(
+            APP_NAME, "Tag to segment by (contacts get tags via "
+            "Edit contact):")
+        if not tag:
+            return
+        kept = segment_contacts(lst["contacts"], tag=tag)
+        if not kept:
+            messagebox.showinfo(APP_NAME, f"No contacts tagged '{tag}'.")
+            return
+        name = unique_name(f"{lst['name']} [{tag.strip()}]",
+                           [x["name"] for x in self.store.data["lists"]])
+        self.store.data["lists"].append(dict(
+            id=new_id("l"), name=name,
+            contacts=copy.deepcopy(kept)))
+        self.store.save(); self.list_var.set(name); self.refresh_all()
+        messagebox.showinfo(
+            APP_NAME, f"Segment '{name}' created with {len(kept)} "
+            "contacts. Original list kept.")
+
+    def _merge_list(self):
+        if not self._guard_not_sending("merge lists"):
+            return
+        lst = self._current_list()
+        others = [x for x in self.store.data["lists"] if x is not lst]
+        if not lst or not others:
+            messagebox.showinfo(APP_NAME, "Need another list to merge in.")
+            return
+        dlg = tk.Toplevel(self); dlg.title("Merge list in")
+        dlg.configure(background=self._palette["bg"])
+        ttk.Label(dlg, text=f"Merge into '{lst['name']}' from:",
+                  padding=8).pack(anchor="w")
+        var = tk.StringVar(value=others[0]["name"])
+        ttk.Combobox(dlg, textvariable=var, state="readonly",
+                     values=[x["name"] for x in others],
+                     width=40).pack(padx=8, pady=4)
+        def do_merge():
+            src = next(x for x in others if x["name"] == var.get())
+            merged, added = merge_contacts(
+                lst["contacts"], copy.deepcopy(src["contacts"]))
+            lst["contacts"] = merged
+            self.store.save(); dlg.destroy(); self.refresh_all()
+            messagebox.showinfo(
+                APP_NAME, f"Merged {added} new contacts from "
+                f"'{src['name']}' into '{lst['name']}' "
+                "(duplicates skipped, source list kept).")
+        ttk.Button(dlg, text="Merge", style="Primary.TButton",
+                   command=do_merge).pack(pady=8)
+        self._setup_dialog(dlg)
+
+    def _export_list(self):
+        lst = self._current_list()
+        if not lst:
+            return
+        path = filedialog.asksaveasfilename(
+            defaultextension=".csv", filetypes=[("CSV", "*.csv")],
+            initialfile=f"{lst['name']}.csv")
+        if not path:
+            return
+        fields = ["email", "name", "company", "city", "country", "tags"]
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f); w.writerow(fields)
+            for c in lst["contacts"]:
+                w.writerow([csv_safe_cell(c.get(k, "")) for k in fields])
+        messagebox.showinfo(APP_NAME, f"List exported:\n{path}")
+
     def _validate_list(self):
         lst = self._current_list()
         if not lst:
@@ -2543,6 +2877,7 @@ class App(tk.Tk if tk is not None else object):
                  "contact).")
         self.tpl_empty.pack(anchor="w", pady=(4, 0))
         bar = ttk.Frame(self.tab_templates); bar.pack(fill="x", pady=8)
+        self.tpl_bar = bar
         ttk.Button(bar, text="New template", style="Primary.TButton",
                    command=self._add_template).pack(side="left")
         for key, label, cmd in [
@@ -2557,6 +2892,15 @@ class App(tk.Tk if tk is not None else object):
             self._state_buttons[key] = btn
         ttk.Button(bar, text="Preview for a contact…",
                    command=self._preview_any_contact).pack(side="left", padx=6)
+        bar2 = ttk.Frame(self.tab_templates); bar2.pack(fill="x", pady=(6, 0))
+        for label, cmd in [("Duplicate", self._duplicate_template),
+                           ("Import…", self._import_template),
+                           ("Export…", self._export_template)]:
+            ttk.Button(bar2, text=label, command=cmd).pack(
+                side="left", padx=(0, 6))
+        ttk.Label(bar2, style="Muted.TLabel", text=(
+            "Fallbacks: {name:friend} uses 'friend' when the field "
+            "is empty.")).pack(side="left", padx=8)
         self._wrap_label(
             self.tab_templates,
             "Placeholders: {name} {email} {company} {city} {country} "
@@ -2572,7 +2916,8 @@ class App(tk.Tk if tk is not None else object):
                 "odd" if i % 2 else "even",), values=(
                 t.get("name", ""), t.get("subject", ""), t.get("format", "")))
         if hasattr(self, "tpl_empty"):
-            self.tpl_empty.pack(anchor="w", pady=(4, 0)) \
+            self.tpl_empty.pack(anchor="w", pady=(4, 0),
+                                  before=getattr(self, "tpl_bar", None)) \
                 if not self.store.data["templates"] else self.tpl_empty.pack_forget()
         self._update_button_states()
 
@@ -2706,6 +3051,77 @@ class App(tk.Tk if tk is not None else object):
             self.store.data["templates"].remove(t)
             self.store.save(); self.refresh_all()
 
+    def _duplicate_template(self):
+        if not self._guard_not_sending("duplicate a template"):
+            return
+        t = self._selected_template()
+        if not t:
+            messagebox.showinfo(APP_NAME, "Select a template first."); return
+        clone = copy.deepcopy(t)
+        clone["id"] = new_id("t")
+        clone["name"] = unique_name(
+            t["name"] + " copy",
+            [x["name"] for x in self.store.data["templates"]])
+        self.store.data["templates"].append(clone)
+        self.store.save(); self.refresh_all()
+
+    def _import_template(self):
+        if not self._guard_not_sending("import a template"):
+            return
+        path = filedialog.askopenfilename(
+            filetypes=[("Template JSON / text", "*.json *.txt"),
+                       ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            with open(path, encoding="utf-8") as f:
+                raw = f.read()
+            if path.lower().endswith(".json"):
+                data = json.loads(raw)
+                items = data if isinstance(data, list) else [data]
+            else:
+                lines = raw.splitlines()
+                subject = lines[0].strip() if lines else ""
+                items = [dict(name=os.path.splitext(
+                    os.path.basename(path))[0], subject=subject,
+                    body="\n".join(lines[1:]).strip(),
+                    format="Plain text", reply_to="")]
+            added = 0
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                tpl = dict(
+                    id=new_id("t"),
+                    name=unique_name(
+                        str(item.get("name") or "Imported template"),
+                        [x["name"] for x in self.store.data["templates"]]),
+                    subject=str(item.get("subject", "")),
+                    body=str(item.get("body", "")),
+                    format=item.get("format") if item.get(
+                        "format") in ("Plain text", "HTML")
+                    else "Plain text",
+                    reply_to=str(item.get("reply_to", "")))
+                self.store.data["templates"].append(tpl); added += 1
+            self.store.save(); self.refresh_all()
+            messagebox.showinfo(APP_NAME, f"Imported {added} template(s).")
+        except Exception as e:
+            messagebox.showerror(APP_NAME, f"Import failed:\n{e}")
+
+    def _export_template(self):
+        t = self._selected_template()
+        if not t:
+            messagebox.showinfo(APP_NAME, "Select a template first."); return
+        path = filedialog.asksaveasfilename(
+            defaultextension=".json", filetypes=[("JSON", "*.json")],
+            initialfile=f"{t['name']}.json")
+        if not path:
+            return
+        export = {k: t.get(k, "") for k in
+                  ("name", "subject", "body", "format", "reply_to")}
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(export, f, indent=1, ensure_ascii=False)
+        messagebox.showinfo(APP_NAME, f"Template exported:\n{path}")
+
     # ---------------- Blacklist ------------------------------------
     def _blacklist_tab(self):
         self._wrap_label(
@@ -2815,6 +3231,8 @@ class App(tk.Tk if tk is not None else object):
 
     # ---------------- Campaigns / Send -----------------------------
     def _send_tab(self):
+        self._send_bar = ttk.Frame(self.tab_send)
+        self._send_bar.pack(fill="x", pady=(0, 6))
         parent = self._scrollable(self.tab_send)
         self._send_parent = parent
         form = ttk.Frame(parent); form.pack(fill="x")
@@ -2830,6 +3248,9 @@ class App(tk.Tk if tk is not None else object):
                                ttk.Combobox(form, state="readonly"))
         self.camp_tpl = field(2, "Template:",
                               ttk.Combobox(form, state="readonly"))
+        for _box in (self.camp_list, self.camp_tpl):
+            _box.bind("<<ComboboxSelected>>",
+                      lambda e: self._update_button_states())
         self.camp_delay = field(3, "Delay between emails (seconds):",
                                 ttk.Entry(form, width=10), sticky="w")
         self.camp_delay.insert(
@@ -2872,14 +3293,14 @@ class App(tk.Tk if tk is not None else object):
                 row=20, column=0, columnspan=2, sticky="w", pady=4)
         self.capacity_label = self._wrap_label(parent, "")
         self.capacity_label.pack(anchor="w", fill="x")
-        bar = ttk.Frame(parent); bar.pack(fill="x", pady=6)
-        ttk.Button(bar, text="Check capacity",
+        bar = self._send_bar
+        ttk.Button(bar, text="Capacity",
                    command=self._check_capacity).pack(side="left")
-        ttk.Button(bar, text="Preflight checklist",
+        ttk.Button(bar, text="Preflight",
                    command=self._show_preflight).pack(side="left", padx=6)
-        ttk.Button(bar, text="Send seed test…",
+        ttk.Button(bar, text="Seed test…",
                    command=self._seed_test).pack(side="left")
-        ttk.Button(bar, text="Save campaign",
+        ttk.Button(bar, text="Save",
                    command=self._save_campaign).pack(side="left", padx=6)
         start_btn = ttk.Button(bar, text="START SENDING",
                                style="Primary.TButton", underline=0,
@@ -2887,7 +3308,7 @@ class App(tk.Tk if tk is not None else object):
         start_btn.pack(side="left", padx=6)
         self._state_buttons["send_start"] = start_btn
         self._tooltip(start_btn, "Start sending this campaign now")
-        pause_btn = ttk.Button(bar, text="Pause / Resume",
+        pause_btn = ttk.Button(bar, text="Pause",
                                command=self._pause_send)
         pause_btn.pack(side="left")
         self._state_buttons["send_pause"] = pause_btn
@@ -2925,9 +3346,16 @@ class App(tk.Tk if tk is not None else object):
     def _refresh_campaigns(self):
         if not hasattr(self, "camp_list"):
             return
-        self.camp_list["values"] = [x["name"] for x in self.store.data["lists"]]
-        self.camp_tpl["values"] = [t["name"] for t in self.store.data["templates"]]
+        lists = [x["name"] for x in self.store.data["lists"]]
+        templates = [t["name"] for t in self.store.data["templates"]]
+        self.camp_list["values"] = lists
+        self.camp_tpl["values"] = templates
         self.camp_saved["values"] = [c["name"] for c in self.store.data["campaigns"]]
+        if lists and self.camp_list.get() not in lists:
+            self.camp_list.set(lists[0])
+        if templates and self.camp_tpl.get() not in templates:
+            self.camp_tpl.set(templates[0])
+        self._update_button_states()
 
     def _campaign_inputs(self):
         lst = next((x for x in self.store.data["lists"]
@@ -3777,6 +4205,115 @@ class App(tk.Tk if tk is not None else object):
                     variant=variant)
 
 
+    # ---------------- Settings -------------------------------------
+    def _settings_tab(self):
+        parent = self._scrollable(self.tab_settings)
+        settings = self.store.data.get("settings", {})
+        form = ttk.Frame(parent); form.pack(fill="x")
+        form.columnconfigure(0, minsize=300)
+        form.columnconfigure(1, weight=1)
+        self._settings_entries = {}
+        rows = [
+            ("delay_seconds", "Default delay between emails (seconds)"),
+            ("footer_text", "Default footer text"),
+            ("postal_address", "Postal address (appended to footer)"),
+            ("seed_emails", "Seed addresses (comma separated)"),
+            ("domain_delay", "Default per-domain delay (seconds)"),
+            ("log_retention_days",
+             "Log retention days (0 = keep forever; pruned rows are "
+             "archived to backups/ first)"),
+        ]
+        for row, (key, label) in enumerate(rows):
+            ttk.Label(form, text=label).grid(
+                row=row, column=0, sticky="w", pady=4, padx=(0, 8))
+            entry = ttk.Entry(form)
+            entry.insert(0, str(settings.get(key, "")))
+            entry.grid(row=row, column=1, sticky="ew", pady=4)
+            self._settings_entries[key] = entry
+        self._settings_vars = {}
+        checks = [
+            ("skip_blacklist", "Skip suppressed recipients (recommended)"),
+            ("auto_suppress",
+             "Offer auto-suppress of hard bounces by default"),
+            ("auto_backup",
+             "Automatic rotating backups in backups/ (keep 7)"),
+        ]
+        row = len(rows)
+        for key, label in checks:
+            var = tk.BooleanVar(value=bool(settings.get(key, True)))
+            self._settings_vars[key] = var
+            ttk.Checkbutton(form, text=label, variable=var).grid(
+                row=row, column=0, columnspan=2, sticky="w", pady=3)
+            row += 1
+        ttk.Label(form, text="Theme").grid(
+            row=row, column=0, sticky="w", pady=4)
+        self._settings_theme = ttk.Combobox(
+            form, values=["Light", "Dark"], state="readonly", width=16)
+        self._settings_theme.set(settings.get("theme", "Light"))
+        self._settings_theme.grid(row=row, column=1, sticky="w", pady=4)
+        row += 1
+        bar = ttk.Frame(parent); bar.pack(fill="x", pady=10)
+        ttk.Button(bar, text="Save settings", style="Primary.TButton",
+                   command=self._save_settings).pack(side="left")
+        ttk.Button(bar, text="Backup now", command=self._backup_data).pack(
+            side="left", padx=6)
+        ttk.Button(bar, text="Restore…", command=self._restore_data).pack(
+            side="left")
+        self._wrap_label(parent, (
+            "Keyboard shortcuts: Ctrl+1…Ctrl+9 switch tabs, F5 "
+            "refreshes, Ctrl+T toggles theme, Ctrl+F focuses the "
+            "search box on Contacts/Reports. Click any table "
+            "heading to sort by that column."), style="Muted.TLabel").pack(
+                anchor="w", fill="x", pady=8)
+        self._wrap_label(parent, (
+            "Privacy by design: no tracking pixels, no open/click "
+            "tracking, no IMAP or DNS lookups. Analytics summarise "
+            "only your local send log."), style="Muted.TLabel").pack(
+                anchor="w", fill="x")
+
+    def _save_settings(self):
+        if not self._guard_not_sending("change settings"):
+            return
+        settings = self.store.data.setdefault("settings", {})
+        try:
+            settings["delay_seconds"] = parse_float_field(
+                self._settings_entries["delay_seconds"].get(),
+                "Default delay", minimum=0, maximum=86400)
+            settings["domain_delay"] = parse_float_field(
+                self._settings_entries["domain_delay"].get(),
+                "Per-domain delay", allow_blank=True, minimum=0) or 0
+            settings["log_retention_days"] = parse_int_field(
+                self._settings_entries["log_retention_days"].get(),
+                "Log retention days", allow_blank=True,
+                minimum=0) or 0
+        except ValueError as e:
+            messagebox.showerror(APP_NAME, str(e)); return
+        for key in ("footer_text", "postal_address", "seed_emails"):
+            settings[key] = self._settings_entries[key].get().strip()
+        for key, var in self._settings_vars.items():
+            settings[key] = bool(var.get())
+        settings["theme"] = self._settings_theme.get()
+        self.store.save()
+        self._apply_theme(); self.refresh_all()
+        messagebox.showinfo(APP_NAME, "Settings saved.")
+
+    def _bind_shortcuts(self):
+        tabs = [self.tab_dash, self.tab_smtp, self.tab_contacts,
+                self.tab_templates, self.tab_send, self.tab_limits,
+                self.tab_black, self.tab_reports, self.tab_settings]
+        for i, tab in enumerate(tabs):
+            self.bind_all(f"<Control-Key-{i + 1}>",
+                          lambda e, t=tab: self.nb.select(t))
+        self.bind_all("<F5>", lambda e: self.refresh_all())
+        self.bind_all("<Control-t>", lambda e: self._toggle_theme())
+        def focus_search(_event):
+            current = self.nb.select()
+            if current == str(self.tab_contacts):
+                self.contact_search.focus_set()
+            elif current == str(self.tab_reports):
+                self.log_search.focus_set()
+        self.bind_all("<Control-f>", focus_search)
+
     # ---------------- Send Limits tab ------------------------------
     def _limits_tab(self):
         frame, tree = self._make_tree(self.tab_limits, [
@@ -3817,16 +4354,18 @@ class App(tk.Tk if tk is not None else object):
         self.log_search = ttk.Entry(search_row,
                                     textvariable=self.log_search_var, width=40)
         self.log_search.pack(side="left", padx=6)
-        self.log_search.bind("<KeyRelease>", lambda e: self._refresh_log())
+        self.log_search.bind(
+            "<KeyRelease>", lambda e: self._debounce(
+                "_log_search_job", self._refresh_log))
         frame, self.log_tree = self._make_tree(self.tab_reports, [
-            ("time", "Time", 150, "w", False),
-            ("server", "Server", 130, "w", True),
-            ("email", "Email", 220, "w", True),
-            ("subject", "Subject", 260, "w", True),
-            ("campaign", "Campaign", 130, "w", True),
-            ("variant", "Var", 45, "w", False),
-            ("status", "Status", 120, "w", False),
-            ("error", "Error", 220, "w", True)])
+            ("time", "Time", 118, "w", False),
+            ("server", "Server", 82, "w", True),
+            ("email", "Email", 148, "w", True),
+            ("subject", "Subject", 128, "w", True),
+            ("campaign", "Campaign", 92, "w", True),
+            ("variant", "Var", 36, "w", False),
+            ("status", "Status", 98, "w", False),
+            ("error", "Error", 148, "w", True)])
         frame.pack(fill="both", expand=True)
         self.log_empty = ttk.Label(
             self.tab_reports, style="Muted.TLabel",
@@ -3834,6 +4373,7 @@ class App(tk.Tk if tk is not None else object):
                  "messages will appear here.")
         self.log_empty.pack(anchor="w", pady=(4, 0))
         bar = ttk.Frame(self.tab_reports); bar.pack(fill="x", pady=8)
+        self.log_bar = bar
         ttk.Button(bar, text="Refresh", command=self._refresh_log).pack(side="left")
         ttk.Button(bar, text="Export report to CSV (Excel)",
                    style="Primary.TButton",
@@ -3842,6 +4382,9 @@ class App(tk.Tk if tk is not None else object):
                    command=self._clear_log).pack(side="left")
         ttk.Button(bar, text="Analytics…",
                    command=self._show_analytics).pack(side="left", padx=6)
+        self.log_info = ttk.Label(self.tab_reports, text="",
+                                  style="Muted.TLabel")
+        self.log_info.pack(anchor="w")
 
     def _refresh_log(self):
         if not hasattr(self, "log_tree"):
@@ -3860,11 +4403,21 @@ class App(tk.Tk if tk is not None else object):
                    "skipped" if status.startswith(("skipped", "paused"))
                    else "odd" if i % 2 else "even")
             self.log_tree.insert("", "end", tags=(tag,), values=(
-                r.get("time", ""), r.get("server", ""), r.get("email", ""),
+                str(r.get("time", ""))[:16].replace("T", " "),
+                r.get("server", ""), r.get("email", ""),
                 r.get("subject", ""), r.get("campaign", ""),
                 r.get("variant", ""), status, r.get("error", "")))
+        if hasattr(self, "log_info"):
+            total_rows = len(self.store.data["log"])
+            shown_rows = min(len(_rows), 2000)
+            self.log_info.config(text=(
+                f"Showing {shown_rows} of {len(_rows)} matching "
+                f"({total_rows} total)"
+                + (" — newest 2,000; search to narrow"
+                   if len(_rows) > 2000 else "")))
         if hasattr(self, "log_empty"):
-            self.log_empty.pack(anchor="w", pady=(4, 0)) \
+            self.log_empty.pack(anchor="w", pady=(4, 0),
+                                  before=getattr(self, "log_bar", None)) \
                 if not _rows else self.log_empty.pack_forget()
 
     def _show_analytics(self):
@@ -3943,12 +4496,16 @@ class ServerDialog(tk.Toplevel if tk is not None else object):
         super().__init__(parent)
         self.title("SMTP server")
         self.result = None
+        # Scrollable so the dialog fits a 900x600 window (v1.5 D).
+        container = parent._scrollable(self) if parent is not None \
+            and hasattr(parent, "_scrollable") else self
+        self._container = container
         self.entries = {}
         row = 0
         for key, label in self.FIELDS:
-            ttk.Label(self, text=label).grid(row=row, column=0, sticky="w", padx=8, pady=3)
+            ttk.Label(container, text=label).grid(row=row, column=0, sticky="w", padx=8, pady=3)
             show = "*" if key == "password" else ""
-            e = ttk.Entry(self, width=46, show=show)
+            e = ttk.Entry(container, width=46, show=show)
             e.grid(row=row, column=1, padx=8, pady=3)
             if server and server.get(key) is not None:
                 val = server.get(key)
@@ -3958,14 +4515,14 @@ class ServerDialog(tk.Toplevel if tk is not None else object):
             self.entries[key] = e; row += 1
         # Group 3: warn about plain-text storage right where the
         # password is entered, not only in the README.
-        ttk.Label(self, wraplength=520, text=(
+        ttk.Label(container, wraplength=520, text=(
             "On Windows, passwords are encrypted with Windows DPAPI when "
             "saved. On macOS / Linux they are stored in plain text in "
             "mailforge_data.json — keep that file private, never share it, "
             "and use an App Password, not your main password.")).grid(
                 row=row, column=0, columnspan=2, padx=8, pady=4); row += 1
-        ttk.Label(self, text="Security").grid(row=row, column=0, sticky="w", padx=8, pady=3)
-        self.security = ttk.Combobox(self, values=["STARTTLS", "SSL", "None"],
+        ttk.Label(container, text="Security").grid(row=row, column=0, sticky="w", padx=8, pady=3)
+        self.security = ttk.Combobox(container, values=["STARTTLS", "SSL", "None"],
                                      state="readonly", width=43)
         self.security.set((server or {}).get("security", "STARTTLS"))
         self.security.grid(row=row, column=1, padx=8, pady=3); row += 1
@@ -3973,10 +4530,10 @@ class ServerDialog(tk.Toplevel if tk is not None else object):
         # the default; picking a tier fills its official cap, so a
         # Google Workspace account on smtp.gmail.com can be 2,000/day
         # instead of Gmail free's 500/day.
-        ttk.Label(self, text="Provider / tier (explicit)").grid(row=row, column=0, sticky="w", padx=8, pady=3)
+        ttk.Label(container, text="Provider / tier (explicit)").grid(row=row, column=0, sticky="w", padx=8, pady=3)
         self.provider_var = tk.StringVar(value="Auto-detect")
         self.provider_box = ttk.Combobox(
-            self, textvariable=self.provider_var,
+            container, textvariable=self.provider_var,
             values=["Auto-detect"] + [p["name"] for p in PROVIDERS],
             state="readonly", width=43)
         self.provider_box.grid(row=row, column=1, padx=8, pady=3); row += 1
@@ -4002,13 +4559,13 @@ class ServerDialog(tk.Toplevel if tk is not None else object):
             self.provider_var.set(self._provider)
             # Not "manual": changing the host re-detects and refills
             # caps (T14); an explicit picker choice sets manual.
-        self.provider_label = ttk.Label(self, text="")
+        self.provider_label = ttk.Label(container, text="")
         self.provider_label.grid(row=row, column=0, columnspan=2, padx=8, pady=4); row += 1
         self.entries["host"].bind("<FocusOut>", lambda e: self._autodetect())
         self.entries["username"].bind("<FocusOut>", lambda e: self._autodetect())
         if not server:
             self.entries["port"].insert(0, "587")
-        bar = ttk.Frame(self); bar.grid(row=row, column=0, columnspan=2, pady=10)
+        bar = ttk.Frame(container); bar.grid(row=row, column=0, columnspan=2, pady=10)
         ttk.Button(bar, text="Detect provider", command=self._autodetect).pack(side="left")
         ttk.Button(bar, text="Save", style="Primary.TButton",
                    command=self._save).pack(side="left", padx=8)

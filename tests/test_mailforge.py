@@ -579,5 +579,52 @@ class TestSchemaV3AndAnalytics(TempStoreCase):
         self.assertIn(b"hello attachment", parts[0].get_payload(decode=True))
 
 
+
+class TestRetentionAndData(TempStoreCase):
+    def test_prune_log_returns_removed_for_archive(self):
+        import datetime as _dt
+        data = mf.empty_data()
+        data["log"] = [dict(time="2026-01-01T10:00:00", status="sent"),
+                       dict(time="2026-12-10T10:00:00", status="sent")]
+        removed = mf.prune_log(data, 30, today=_dt.date(2026, 12, 11))
+        self.assertEqual(len(removed), 1)
+        self.assertEqual(len(data["log"]), 1)
+        self.assertEqual(mf.prune_log(data, 0), [])
+
+    def test_prune_old_counts(self):
+        import datetime as _dt
+        data = mf.empty_data()
+        data["daily_counts"] = {"2020-01-01": {"k": 1},
+                                "2026-12-11": {"k": 2}}
+        data["monthly_counts"] = {"2020-01": {"k": 1},
+                                  "2026-12": {"k": 2}}
+        mf.prune_old_counts(data, today=_dt.date(2026, 12, 11))
+        self.assertEqual(list(data["daily_counts"]), ["2026-12-11"])
+        self.assertEqual(list(data["monthly_counts"]), ["2026-12"])
+
+    def test_rotate_backups_keeps_seven(self):
+        src = os.path.join(self.tmp.name, "mailforge_data.json")
+        with open(src, "w") as f:
+            f.write("{}")
+        bdir = os.path.join(self.tmp.name, "backups")
+        os.makedirs(bdir)
+        for i in range(9):
+            with open(os.path.join(
+                    bdir, f"mailforge-backup-2026-01-{i+1:02d}.json"),
+                    "w") as f:
+                f.write("{}")
+        mf.rotate_backups(src, keep=7, backup_dir=bdir)
+        self.assertEqual(len(os.listdir(bdir)), 7)
+
+    def test_merge_and_segment(self):
+        a = [dict(email="a@example.com", tags="vip"),
+             dict(email="b@example.com", tags="beta", country="PK")]
+        merged, added = mf.merge_contacts(
+            a, [dict(email="A@example.com"), dict(email="c@example.com")])
+        self.assertEqual((len(merged), added), (3, 1))
+        self.assertEqual(len(mf.segment_contacts(a, tag="vip")), 1)
+        self.assertEqual(len(mf.segment_contacts(a, country="pk")), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

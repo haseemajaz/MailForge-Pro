@@ -1,0 +1,83 @@
+MailForge Pro - Changelog
+Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
+==========================================================
+
+v1.5.0 (2026-12-11) - integrity, send safely, campaign power,
+data/insight/visual
+----------------------------------------------------------------
+Implemented from the v1.5 improvement audit (A -> B -> C -> D).
+59 unit tests + ruff + GUI smoke (xvfb) in CI on
+Ubuntu/Windows x Python 3.9/3.12. Data schema v3 (v1.4 data
+loads and migrates; old log rows tolerated).
+
+A. INTEGRITY
+- Restore validation is now deep: nested junk is rejected
+  before the data file is replaced, a future schema version is
+  refused instead of silently downgraded, Infinity/NaN never
+  survive, and restore itself is atomic.
+- Editing a server's host (e.g. Gmail -> Outlook) refills the
+  provider cap instead of keeping the stale one.
+- Campaign progress marking is O(1) per send (was O(n^2)).
+- Circuit breaker: server-level failures (auth/connect) take
+  the server out of rotation and auto-disable it with the
+  reason shown, instead of failing every recipient; pre-send
+  failures retry the same contact on the next server.
+- Time-based save flushing (~5s), close waits for the worker,
+  complete sending guards, capacity dedupes duplicate servers
+  and no longer crashes without a template, monthly caps bind
+  even without a daily cap, numeric typos are errors (never a
+  silent "no cap"), duplicate names/IDs are made unique
+  (UUIDs), test emails respect caps, DPAPI decrypt failure is
+  surfaced instead of a blank-password login.
+- Test file now runs all tests when invoked directly; ruff and
+  a GUI smoke test added to CI.
+
+B. SEND SAFELY
+- Preflight checklist panel before sending: advisory
+  heuristics only, deliberately no fake spam score.
+- Suppression centre (replaces Blacklist): address and whole
+  domain (@example.com) entries, CSV import/export with
+  reason/source, opt-in offer to auto-suppress hard bounces
+  (550/551/553) after a campaign.
+- Footer / postal-address block appended to every message.
+- Seed-list test sends and preview for any chosen contact.
+- Server enable/disable, per-server health history, and
+  auto-disable surfacing after server-level failures.
+- Warm-up ramp per server and per-recipient-domain throttling.
+
+C. CAMPAIGN POWER
+- Send-log attribution (campaign/template/variant/server,
+  schema v3) and local analytics. No tracking pixels and no
+  open/click tracking, by design.
+- Scheduling while the app is open (missed schedules prompt),
+  send window, and cap-out auto-resume. Honest limit: the PC
+  and app must stay on; this is not a background service.
+- Attachments copied to attachments/ under hash names;
+  warn over 5 MB total, refuse over 20 MB.
+- A/B subject split, deterministic per contact; the winner is
+  judged manually from Reports analytics.
+- Campaign clone/rename/delete with unique-name enforcement.
+
+D. DATA, INSIGHT & VISUAL
+- Log retention setting with archive-before-prune to backups/,
+  old counter pruning, debounced search.
+- Contact editing, tags, tag segments, list merge and export.
+- Template duplicate/import/export and {name:friend} fallbacks.
+- Automatic rotating backups in backups/ (keep 7).
+- Settings tab, click-to-sort table headings, keyboard
+  shortcuts (Ctrl+1..9, F5, Ctrl+T, Ctrl+F).
+- Visual fixes verified by screenshots at 900x600 in light
+  and dark: dashboard and campaigns scroll instead of
+  clipping, START SENDING always visible, Reports Error
+  column on screen, theme toggle preserves unsaved edits and
+  selections, dark theme covers classic-widget surfaces,
+  capacity bars aligned, START gated until configured,
+  truncation counts shown, empty states stay in place.
+
+NOT BUILT (deliberate): open/click tracking, IMAP bounce
+processing, DNS SPF/DKIM/DMARC lookups (no stdlib TXT
+resolver), background service / cloud sync.
+
+Still unverified on a real Windows PC: live SMTP send and the
+DPAPI encrypt/decrypt round-trip. Test both before a large
+campaign.

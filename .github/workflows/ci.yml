@@ -48,7 +48,7 @@ jobs:
       - name: "Check release files are present"
         shell: bash
         run: |
-          for f in README.md LICENSE NOTICE RUN.bat START-HERE.txt README-FIRST-RUN.txt CHANGELOG-v1.3.txt CHANGELOG-v1.4.txt SEND-LIMITS.txt SETTINGS.txt sample-contacts.csv sample-template.txt mailforge_data.example.json screenshot.png; do
+          for f in README.md LICENSE NOTICE RUN.bat START-HERE.txt README-FIRST-RUN.txt CHANGELOG-v1.3.txt CHANGELOG-v1.4.txt CHANGELOG-v1.5.txt SEND-LIMITS.txt SETTINGS.txt sample-contacts.csv sample-template.txt mailforge_data.example.json screenshot.png; do
             test -f "$f" || { echo "missing $f"; exit 1; }
           done
       - name: "Check no local data file is tracked"

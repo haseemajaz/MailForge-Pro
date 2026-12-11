@@ -1,4 +1,4 @@
-MailForge Pro v1.4.0 by Tetra Technology
+MailForge Pro v1.5.0 by Tetra Technology
 =========================================
 Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
 
@@ -8,11 +8,13 @@ app from inside the zip.
 
 WHAT IS INSIDE
 --------------
-mailforge-pro.py        The app itself (v1.4.0, 2,878 lines)
+mailforge-pro.py        The app itself (v1.5.0, 4,777 lines)
                         Python 3.9+, standard library only, no pip installs.
                         Sends for REAL via your own SMTP servers.
 RUN.bat                 Windows launcher - double-click this to start.
 README-FIRST-RUN.txt    First-run guide: Python, App Passwords, test send.
+CHANGELOG-v1.5.txt      What changed in v1.5 (integrity, send safely,
+                        campaign power, data/insight/visual).
 CHANGELOG-v1.4.txt      What changed in v1.4 (safety, engine, data, visuals).
 CHANGELOG-v1.3.txt      What changed in v1.3, and what v1.1 / v1.2 fixed.
 LICENSE                 Apache License 2.0 - Tetra Technology.
@@ -47,8 +49,9 @@ mailforge_data.json. Your old file is kept, not deleted.
 YOUR DATA
 ---------
 The app creates mailforge_data.json next to mailforge-pro.py.
-It holds your servers, lists, templates, campaigns, blacklist
-and send log. On Windows, SMTP passwords are now encrypted with
+It holds your servers, lists, templates, campaigns, suppression
+list and send log. Automatic rotating backups go to backups/;
+campaign attachments are copied to attachments/. On Windows, SMTP passwords are now encrypted with
 Windows DPAPI (see SETTINGS.txt). On other systems they are still
 plain text - keep the file private and never share or upload it.
 Use Dashboard > Backup data to back it up.
