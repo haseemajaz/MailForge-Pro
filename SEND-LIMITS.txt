@@ -1,7 +1,7 @@
 MailForge Pro by Tetra Technology - Official Send Limits
 Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
 =========================================================
-The app enforces these caps per server, on a rolling 24-hour window.
+The app enforces these caps per server, per calendar day (counts reset at midnight).
 When a server hits its cap it is skipped, the sender rotates to the
 next server, and the campaign auto-pauses when the whole pool is capped.
 If your provider approves a higher quota, override the cap per-server.

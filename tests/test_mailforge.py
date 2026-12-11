@@ -207,3 +207,125 @@ class TestCapacityPlan(unittest.TestCase):
     def test_progress_key_distinguishes_list(self):  # T5
         self.assertNotEqual(mf.progress_key("C", "List A", "T"),
                             mf.progress_key("C", "List B", "T"))
+
+
+class TestValidateData(unittest.TestCase):
+    def test_rejects_non_dict_and_wrong_types(self):  # T12
+        self.assertTrue(mf.validate_data([1, 2])[1])
+        self.assertTrue(mf.validate_data({"servers": "x"})[1])
+        self.assertTrue(mf.validate_data({"settings": [1]})[1])
+        self.assertTrue(mf.validate_data(
+            {"servers": [{"security": "TLS"}]})[1])
+
+    def test_normalises_defaults_and_schema(self):
+        data, err = mf.validate_data({"servers": []})
+        self.assertEqual(err, "")
+        self.assertEqual(data["schema_version"], mf.SCHEMA_VERSION)
+        self.assertEqual(data["settings"]["theme"], "Light")
+        self.assertIn("monthly_counts", data)
+
+
+class TestParseContacts(unittest.TestCase):
+    def test_headerless_first_contact_kept(self):  # T11
+        contacts, skipped, _ = mf.parse_contacts(
+            "a@example.com,Alice\nb@example.com,Bob\n")
+        self.assertEqual([c["email"] for c in contacts],
+                         ["a@example.com", "b@example.com"])
+        self.assertEqual(contacts[0]["name"], "Alice")
+
+    def test_headered_tab_and_duplicate_headers(self):
+        contacts, _s, _n = mf.parse_contacts(
+            "email\tname\tname\nx@example.com\tXavier\tX2\n")
+        self.assertEqual(contacts[0]["name"], "Xavier")
+        self.assertEqual(contacts[0]["name_2"], "X2")
+
+    def test_dedupe_and_invalid(self):
+        contacts, skipped, _ = mf.parse_contacts(
+            "email,name\na@example.com,A\nA@example.com,Again\nnope,N\n")
+        self.assertEqual(len(contacts), 1)
+        self.assertEqual(skipped, 2)
+
+    def test_cp1252_fallback_reported(self):
+        contacts, _s, note = mf.parse_contacts(
+            "email,name\na@example.com,Ren\xe9\n".encode("cp1252"))
+        self.assertEqual(contacts[0]["name"], "Ren\xe9")
+        self.assertIn("1252", note)
+
+
+class TestPersonaliseV14(unittest.TestCase):
+    def test_single_pass_no_double_substitution(self):  # T16
+        c = dict(name="{company}", company="Acme")
+        self.assertEqual(mf.personalise("Hi {name}", c), "Hi {company}")
+
+    def test_unknown_in_spintax_branch_reported(self):
+        c = dict(name="Sara")
+        self.assertEqual(
+            mf.find_unknown_placeholders("{Hi {nmae}|Hello} {name}", c),
+            ["nmae"])
+
+    def test_case_insensitive_placeholder(self):
+        self.assertEqual(mf.personalise("Hi {Name}", dict(name="Sara")),
+                         "Hi Sara")
+
+    def test_html_escaping_and_text_part(self):  # T18
+        srv = dict(username="me@example.com", from_email="me@example.com")
+        msg = mf.build_message(
+            srv, dict(email="you@example.com", name="<b>You</b>"),
+            dict(subject="Hi", body="<p>Hello {name}</p>", format="HTML"))
+        parts = list(msg.walk())
+        html_part = [p for p in parts
+                     if p.get_content_type() == "text/html"][0]
+        text_part = [p for p in parts
+                     if p.get_content_type() == "text/plain"][0]
+        self.assertIn("&lt;b&gt;You&lt;/b&gt;", html_part.get_content())
+        self.assertIn("Hello <b>You</b>", text_part.get_content())
+
+    def test_header_newline_stripped_and_bad_from_rejected(self):  # T17
+        srv = dict(username="me@example.com", from_email="me@example.com")
+        msg = mf.build_message(
+            srv, dict(email="you@example.com", name="You\nBcc: x@y.z"),
+            dict(subject="Hi {name}", body="B", format="Plain text"))
+        self.assertNotIn("\n", msg["Subject"])
+        with self.assertRaises(ValueError):
+            mf.build_message(dict(username="not-an-email"),
+                             dict(email="you@example.com"),
+                             dict(subject="s", body="b"))
+
+
+class TestProviderAndMonthly(TempStoreCase):
+    def test_host_primary_detection(self):  # T14
+        p = mf.detect_provider("smtp.custom.example", "outlook@custom.example")
+        self.assertEqual(p["name"], "Custom / Own server")
+        p = mf.detect_provider("smtp.office365.com", "a@b.example")
+        self.assertEqual(p["daily"], 10000)
+
+    def test_ses_sandbox_rate_and_smtp2go_monthly(self):  # T23
+        ses = [p for p in mf.PROVIDERS if "sandbox" in p["name"]][0]
+        self.assertEqual(ses["per_minute"], 60)
+        store = mf.Store()
+        srv = dict(id="s1", host="mail.smtp2go.com", username="u",
+                   provider="SMTP2GO (free)", daily_limit=200,
+                   monthly_limit=2)
+        store.record_sent(srv); store.record_sent(srv)
+        self.assertEqual(store.remaining(srv), 0)  # monthly cap binds
+
+    def test_counter_survives_host_edit(self):  # T7
+        store = mf.Store()
+        old = dict(id="s1", host="smtp.gmail.com", username="a@gmail.com",
+                   daily_limit=500)
+        store.record_sent(old)
+        new = dict(old, host="smtp.googlemail.com")
+        store.migrate_counter_key(old, new)
+        self.assertEqual(store.sent_today(new), 1)
+        self.assertEqual(store.remaining(new), 499)
+
+    def test_save_roundtrip_and_lock(self):  # T13
+        store = mf.Store()
+        store.data["blacklist"] = ["x@example.com"]
+        self.assertTrue(store.save())
+        self.assertEqual(mf.Store().data["blacklist"], ["x@example.com"])
+        lock_path = os.path.join(self.tmp.name, "instance.lock")
+        first = mf.acquire_single_instance(lock_path)
+        self.assertIsNotNone(first)
+        self.assertIsNone(mf.acquire_single_instance(lock_path))
+        first.close()

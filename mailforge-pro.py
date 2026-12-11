@@ -23,7 +23,7 @@ Features
 - Provider auto-detection: adding a server fills in its official
   daily cap, per-minute cap and max recipients per message
 - Hard limit enforcement: a server is skipped once it reaches its
-  cap for the rolling calendar day, the sender rotates to the next
+  cap for the calendar day, the sender rotates to the next
   server, and a campaign auto-pauses when the whole pool is capped
 - Unlimited contact lists: import TXT / CSV, de-duplicate, validate,
   blacklist suppression and country / domain (TLD) filtering
@@ -56,7 +56,9 @@ so your accounts do not get blocked. If your provider approves a
 higher quota for you, override the cap per-server in the editor.
 """
 import base64
+import copy
 import csv
+import html as _html
 import json
 import os
 import random
@@ -179,7 +181,7 @@ PROVIDERS = [
  dict(name="Google Workspace", match=["workspace"],
       daily=2000, per_minute=None, per_message=2000,
       notes="Workspace accounts: 2,000 / day (trial: 500 / day)."),
- dict(name="Google Workspace (trial)", match=["gmail-trial"],
+ dict(name="Google Workspace (trial)", match=[],
       daily=500, per_minute=None, per_message=500,
       notes="Workspace trial accounts are capped at 500 / day."),
  dict(name="Outlook.com", match=["outlook.com", "hotmail", "live.com"],
@@ -188,26 +190,26 @@ PROVIDERS = [
  dict(name="Microsoft 365 / Outlook", match=["office365", "outlook"],
       daily=10000, per_minute=30, per_message=500,
       notes="10,000 recipients / day and 30 messages / minute per mailbox."),
- dict(name="Amazon SES (sandbox)", match=["amazonaws-sandbox"],
-      daily=200, per_minute=None, per_message=50,
+ dict(name="Amazon SES (sandbox)", match=[],
+      daily=200, per_minute=60, per_message=50,
       notes="Sandbox: 200 / day at 1 / second, 50 recipients / message."),
- dict(name="Amazon SES (production)", match=["amazonaws", "ses."],
+ dict(name="Amazon SES (production)", match=["amazonaws.com"],
       daily=None, per_minute=None, per_message=50,
       notes="Production quota is per-account - enter your approved quota."),
- dict(name="SendGrid (free trial)", match=["sendgrid-trial"],
+ dict(name="SendGrid (free trial)", match=[],
       daily=100, per_minute=None, per_message=None,
       notes="Free trial: 100 / day for 60 days."),
  dict(name="SendGrid", match=["sendgrid"],
       daily=None, per_minute=None, per_message=None,
       notes="Paid plans vary - enter the daily cap of your plan."),
- dict(name="Mailgun (free)", match=["mailgun-free"],
+ dict(name="Mailgun (free)", match=[],
       daily=100, per_minute=None, per_message=None,
       notes="Free plan: 100 / day."),
  dict(name="Mailgun", match=["mailgun"],
       daily=None, per_minute=None, per_message=None,
       notes="Paid plans vary - enter the daily cap of your plan."),
  dict(name="SMTP2GO (free)", match=["smtp2go"],
-      daily=200, per_minute=None, per_message=None,
+      daily=200, per_minute=None, per_message=None, monthly=1000,
       notes="Free: 200 / day, 1,000 / month."),
  dict(name="Yahoo Mail", match=["yahoo"],
       daily=None, per_minute=None, per_message=None,
@@ -221,15 +223,22 @@ PROVIDERS = [
 ]
 
 def detect_provider(host="", username=""):
-    text = (host + " " + username).lower()
-    best = PROVIDERS[-1]
-    best_len = -1
-    for p in PROVIDERS:
-        for m in p["match"]:
-            if m and m in text and len(m) > best_len:
-                best, best_len = p, len(m)
-    # smtp.gmail.com should be Gmail free by default, not Workspace
-    return best
+    """Host-primary provider detection (T14): a username containing
+    e.g. 'outlook' on a custom host must not mis-detect. The
+    username is consulted only via its domain part, and only when
+    the host matched nothing. Trial/free tiers are picker-only."""
+    def best_in(text):
+        best, best_len = None, -1
+        for p in PROVIDERS:
+            for m in p["match"]:
+                if m and m in text and len(m) > best_len:
+                    best, best_len = p, len(m)
+        return best
+    found = best_in((host or "").lower())
+    if found:
+        return found
+    domain = (username or "").lower().rsplit("@", 1)[-1]
+    return best_in(domain) or PROVIDERS[-1]
 
 def spin(text):
     """Expand spintax {a|b|c} (one level, repeatable)."""
@@ -242,28 +251,60 @@ def spin(text):
     return text
 
 def find_unknown_placeholders(text, contact):
-    """Placeholders in text (after spintax) that are not a contact
-    field. v1.3: these are reported, never silently deleted."""
-    spun = spin(text or "")
-    known = {str(k) for k in (contact or {}).keys()}
-    found = re.findall(r"\{([a-zA-Z0-9_]+)\}", spun)
-    return sorted(set(found) - known)
+    """Placeholders not a contact field, checked BEFORE spintax so
+    an unknown inside any spintax branch is reported (T16).
+    Placeholder names match contact fields case-insensitively."""
+    expanded = text or ""
+    for _ in range(10):  # unfold {a|b} into "a b" so branches are checked
+        new = re.sub(r"\{([^{}]*\|[^{}]*)\}",
+                     lambda m: m.group(1).replace("|", " "), expanded)
+        if new == expanded:
+            break
+        expanded = new
+    known = {str(k).lower() for k in (contact or {}).keys()}
+    found = re.findall(r"\{([a-zA-Z0-9_]+)\}", expanded)
+    return sorted({f for f in found if f.lower() not in known})
 
-def personalise(text, contact):
-    """Personalise text, leaving unknown placeholders visible.
-    Use find_unknown_placeholders() to warn about them."""
-    out = spin(text or "")
-    for k, v in (contact or {}).items():
-        out = out.replace("{" + str(k) + "}", str(v or ""))
-    # v1.3: unknown placeholders are left in place, not deleted.
-    return out
+def personalise(text, contact, escape_html=False):
+    """Single-pass personalisation (T16): substituted values are
+    never re-scanned, so a value containing {company} stays literal.
+    Unknown placeholders are left visible. With escape_html, values
+    are HTML-escaped (T18) while the template markup is untouched."""
+    lookup = {str(k).lower(): str(v or "")
+              for k, v in (contact or {}).items()}
+    def repl(m):
+        key = m.group(1).lower()
+        if key not in lookup:
+            return m.group(0)
+        value = lookup[key]
+        return _html.escape(value, quote=True) if escape_html else value
+    return re.sub(r"\{([a-zA-Z0-9_]+)\}", repl, spin(text or ""))
+
+def html_to_text(markup):
+    """Derive a readable plain-text part from an HTML body (T18)."""
+    text = re.sub(r"(?is)<(script|style).*?>.*?</\1>", "", markup or "")
+    text = re.sub(r"(?i)<br\s*/?>", "\n", text)
+    text = re.sub(r"(?i)</(p|div|li|tr|h[1-6])>", "\n\n", text)
+    text = re.sub(r"(?s)<[^>]+>", "", text)
+    text = _html.unescape(text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+def validate_email_address(value, label="Email address"):
+    """Return the cleaned address or raise ValueError (T17)."""
+    addr = str(value or "").strip()
+    if not EMAIL_RE.match(addr):
+        raise ValueError(f"{label} {addr!r} is not a valid email address.")
+    return addr
 
 # ------------------------------------------------------------------
 # Local storage
 # ------------------------------------------------------------------
+SCHEMA_VERSION = 2
+
 def empty_data():
-    return dict(servers=[], lists=[], templates=[], campaigns=[],
-                blacklist=[], log=[], daily_counts={},
+    return dict(schema_version=SCHEMA_VERSION,
+                servers=[], lists=[], templates=[], campaigns=[],
+                blacklist=[], log=[], daily_counts={}, monthly_counts={},
                 campaign_progress={}, onboarding=dict(tested=False,
                 test_sent=False), settings=dict(
                     delay_seconds=5, skip_blacklist=True,
@@ -274,10 +315,86 @@ def empty_data():
                 # a visible per-campaign field (off by default), and
                 # format/blacklist validation runs on every send.
 
+def validate_data(loaded):
+    """Validate/normalise a loaded data dict (T12). Returns
+    (normalised_data, error_string). error is '' when usable.
+    Unknown extra keys are kept for forward compatibility."""
+    if not isinstance(loaded, dict):
+        return None, "top level is not a JSON object"
+    base = empty_data()
+    for key in ("servers", "lists", "templates", "campaigns", "log"):
+        value = loaded.get(key, [])
+        if not isinstance(value, list) or not all(
+                isinstance(x, dict) for x in value):
+            return None, f"'{key}' must be a list of objects"
+        base[key] = value
+    blacklist = loaded.get("blacklist", [])
+    if not isinstance(blacklist, list) or not all(
+            isinstance(x, str) for x in blacklist):
+        return None, "'blacklist' must be a list of email addresses"
+    base["blacklist"] = blacklist
+    for key in ("daily_counts", "monthly_counts", "campaign_progress"):
+        value = loaded.get(key) or {}
+        if not isinstance(value, dict):
+            return None, f"'{key}' must be an object"
+        base[key] = value
+    for key in ("settings", "onboarding"):
+        value = loaded.get(key) or {}
+        if not isinstance(value, dict):
+            return None, f"'{key}' must be an object"
+        base[key] = {**empty_data()[key], **value}
+    for srv in base["servers"]:
+        for key in ("daily_limit", "per_minute", "monthly_limit", "port"):
+            value = srv.get(key)
+            if value is not None and value != "":
+                try:
+                    srv[key] = int(value)
+                except (TypeError, ValueError):
+                    return None, f"server '{key}' must be a number"
+        sec = str(srv.get("security") or "STARTTLS").strip().upper()
+        if sec not in ("STARTTLS", "SSL", "NONE"):
+            return None, f"server security {srv.get('security')!r} is not recognised"
+        srv["security"] = "None" if sec == "NONE" else sec
+    theme = str(base["settings"].get("theme", "Light")).strip().lower()
+    base["settings"]["theme"] = "Dark" if theme == "dark" else "Light"
+    for key, value in loaded.items():
+        base.setdefault(key, value)
+    base["schema_version"] = SCHEMA_VERSION
+    return base, ""
+
+def acquire_single_instance(lock_path=None):
+    """Hold an OS file lock so two instances cannot clobber the
+    data file / double-spend caps (T13). Returns the open handle
+    to keep for the process lifetime, or None if already running.
+    Best-effort: if locking is unavailable, returns a handle."""
+    path = lock_path or (DATA_FILE + ".lock")
+    try:
+        handle = open(path, "a+")
+    except Exception:
+        return None
+    try:
+        if os.name == "nt":
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except Exception:
+        try:
+            handle.close()
+        except Exception:
+            pass
+        return None
+    return handle
+
 class Store:
     def __init__(self):
         self.data = empty_data()
         self.load_warning = ""
+        self.save_error = ""
+        self.dpapi_warning = ""
+        self._save_lock = threading.RLock()
         self._today_cache = {}
         self.load()
     def load(self):
@@ -294,6 +411,10 @@ class Store:
         try:
             with open(src_file, encoding="utf-8") as f:
                 loaded = json.load(f)
+            _normalised, _err = validate_data(loaded)
+            if _err:
+                raise ValueError(f"invalid data file: {_err}")
+            loaded = _normalised
         except Exception:
             # Corrupt main file: try the backup instead of wiping
             # everything, and keep the corrupt file for inspection.
@@ -301,6 +422,10 @@ class Store:
             try:
                 with open(bak, encoding="utf-8") as f:
                     loaded = json.load(f)
+                _normalised, _err = validate_data(loaded)
+                if _err:
+                    raise ValueError(f"invalid backup: {_err}")
+                loaded = _normalised
                 self.load_warning = ("mailforge_data.json was corrupt, "
                                      "restored from mailforge_data.json.bak")
             except Exception:
@@ -314,15 +439,7 @@ class Store:
                 self.load_warning = ("mailforge_data.json was corrupt and "
                                      f"could not be restored; kept as {corrupt}")
                 return
-        base = empty_data()
-        base.update(loaded)
-        base["settings"] = {**empty_data()["settings"],
-                            **loaded.get("settings", {})}
-        base["daily_counts"] = loaded.get("daily_counts") or {}
-        base["campaign_progress"] = loaded.get("campaign_progress") or {}
-        base["onboarding"] = {**empty_data()["onboarding"],
-                              **loaded.get("onboarding", {})}
-        self.data = base
+        self.data = loaded  # already validated + normalised (T12)
         self._today_cache = {}
         if getattr(self, "_migrated_from_legacy", False):
             self.load_warning = ("Loaded your old atlas_data.json and "
@@ -331,51 +448,64 @@ class Store:
             # Save as the new name (passwords DPAPI-encrypted on Windows).
             self.save()
     def save(self):
-        # v1.3: on Windows, migrate plain-text passwords to DPAPI
-        # before writing. In-memory values stay usable (smtp_connect
-        # decrypts DPAPI values via resolve_password()).
-        if _dpapi_available():
-            for srv in self.data.get("servers", []):
-                pw = srv.get("password", "") or ""
-                if pw and not str(pw).startswith("DPAPI:"):
-                    enc = dpapi_encrypt(pw)
-                    if enc:
-                        srv["password"] = enc
-        # Atomic save: write temp file in the same folder, fsync,
-        # keep a .bak of the last good file, then rename into place.
-        # An interrupted write can no longer wipe mailforge_data.json.
-        tmp = DATA_FILE + ".tmp"
-        bak = DATA_FILE + ".bak"
-        try:
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self.data, f, indent=1, ensure_ascii=False)
-                f.flush()
-                os.fsync(f.fileno())
-            if os.path.exists(DATA_FILE):
+        """Atomic, locked save (T13). Returns True on success;
+        failures set self.save_error instead of being swallowed.
+        On Windows plain passwords migrate to DPAPI; an encrypt
+        failure sets self.dpapi_warning (T20) — never silent."""
+        with self._save_lock:
+            self.dpapi_warning = ""
+            if _dpapi_available():
+                for srv in self.data.get("servers", []):
+                    pw = srv.get("password", "") or ""
+                    if pw and not str(pw).startswith("DPAPI:"):
+                        enc = dpapi_encrypt(pw)
+                        if enc:
+                            srv["password"] = enc
+                        else:
+                            self.dpapi_warning = (
+                                "Windows DPAPI encryption failed for "
+                                f"server '{srv.get('name','')}' — its "
+                                "password is stored in PLAIN TEXT. "
+                                "Keep mailforge_data.json private.")
+            self.data["schema_version"] = SCHEMA_VERSION
+            snapshot = copy.deepcopy(self.data)
+            tmp = f"{DATA_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
+            bak = DATA_FILE + ".bak"
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    if os.name != "nt":
+                        try:
+                            os.chmod(tmp, 0o600)
+                        except Exception:
+                            pass
+                    json.dump(snapshot, f, indent=1, ensure_ascii=False)
+                    f.flush()
+                    os.fsync(f.fileno())
+                if os.path.exists(DATA_FILE):
+                    try:
+                        import shutil
+                        shutil.copyfile(DATA_FILE, bak)
+                    except Exception:
+                        pass
+                os.replace(tmp, DATA_FILE)
                 try:
-                    import shutil
-                    shutil.copyfile(DATA_FILE, bak)
+                    if os.name != "nt":
+                        os.chmod(DATA_FILE, 0o600)
+                        if os.path.exists(bak):
+                            os.chmod(bak, 0o600)
                 except Exception:
                     pass
-            os.replace(tmp, DATA_FILE)
-            # Passwords: DPAPI-encrypted on Windows, plain text elsewhere: restrict
-            # permissions where the OS allows it (POSIX 0600).
-            # Windows: no chmod equivalent here; the in-app warning
-            # is the protection. Best-effort only, never fatal.
-            try:
-                if os.name != "nt":
-                    os.chmod(DATA_FILE, 0o600)
-                    if os.path.exists(bak):
-                        os.chmod(bak, 0o600)
-            except Exception:
-                pass
-        except Exception as e:
-            print("Could not save data:", e)
-            try:
-                if os.path.exists(tmp):
-                    os.remove(tmp)
-            except Exception:
-                pass
+                self.save_error = ""
+                return True
+            except Exception as e:
+                self.save_error = f"Could not save data: {e}"
+                print(self.save_error)
+                try:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+                except Exception:
+                    pass
+                return False
     # -- daily usage -------------------------------------------------
     # Daily counts live in a separate daily_counts dict, keyed by the
     # server's host+username (not its generated id), so neither
@@ -393,6 +523,9 @@ class Store:
         day = self.data.setdefault("daily_counts", {}).setdefault(today, {})
         key = self._counter_key(server)
         day[key] = int(day.get(key, 0)) + 1
+        month = self.data.setdefault("monthly_counts", {}).setdefault(
+            today[:7], {})
+        month[key] = int(month.get(key, 0)) + 1
         # Group 2: keep the cached daily count in step, so
         # sent_today() never needs to re-scan the log.
         ck = (today, key)
@@ -434,7 +567,32 @@ class Store:
             return 0  # unreadable cap: block rather than uncap (T8)
         if cap <= 0:
             return 0  # 0 means blocked, never unlimited (T8)
-        return max(0, cap - self.sent_today(server))
+        left = max(0, cap - self.sent_today(server))
+        monthly = server.get("monthly_limit")
+        if monthly is None and "smtp2go" in str(
+                server.get("provider", "")).lower():
+            monthly = 1000  # SMTP2GO free tier (T23)
+        if monthly:
+            month_left = max(0, int(monthly) - self.sent_this_month(server))
+            left = min(left, month_left)
+        return left
+    def sent_this_month(self, server):
+        key = self._counter_key(server) if isinstance(server, dict) else str(server)
+        return int(self.data.get("monthly_counts", {})
+                   .get(date.today().isoformat()[:7], {}).get(key, 0))
+    def migrate_counter_key(self, old_server, new_server):
+        """Carry today/month counts across a host/username edit so
+        editing a server cannot reset its cap (T7)."""
+        old_key = self._counter_key(old_server)
+        new_key = self._counter_key(new_server)
+        if old_key == new_key:
+            return
+        for store_key, period in (("daily_counts", date.today().isoformat()),
+                                  ("monthly_counts", date.today().isoformat()[:7])):
+            bucket = self.data.get(store_key, {}).get(period, {})
+            if old_key in bucket:
+                bucket[new_key] = int(bucket.get(new_key, 0)) + int(bucket.pop(old_key))
+        self._today_cache.clear()
 
 # ------------------------------------------------------------------
 # Real SMTP sending
@@ -617,6 +775,72 @@ def progress_key(name, list_name="", template_name=""):
     return "|".join(str(x or "").strip().lower()
                     for x in (name, list_name, template_name))
 
+_CONTACT_FIELDS = ("email", "name", "company", "city", "country")
+
+def parse_contacts(raw):
+    """Parse imported contacts transactionally (T11): returns
+    (contacts, skipped_count, encoding_note). Handles headered and
+    headerless CSV, comma/semicolon/tab delimiters, duplicate
+    headers, and non-UTF-8 files (cp1252 fallback, reported).
+    Nothing is mutated here — the caller commits on success."""
+    if isinstance(raw, bytes):
+        try:
+            text, note = raw.decode("utf-8-sig"), ""
+        except UnicodeDecodeError:
+            text = raw.decode("cp1252", errors="replace")
+            note = "File was not UTF-8; decoded as Windows-1252."
+    else:
+        text, note = raw, ""
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return [], 0, note
+    sample = "\n".join(lines[:20])
+    delimiter = ","
+    for cand in ("\t", ";", ","):
+        if cand in sample:
+            delimiter = cand
+            break
+    rows = list(csv.reader(lines, delimiter=delimiter))
+    first = [c.strip().lower() for c in rows[0]]
+    header_words = {"email", "e-mail", "mail", "name", "company",
+                    "city", "country", "first name", "last name"}
+    has_header = bool(set(first) & header_words) or not any(
+        "@" in c for c in first)
+    if has_header:
+        headers, data_rows = [], rows[1:]
+        seen = {}
+        for h in first:
+            h = h or "column"
+            seen[h] = seen.get(h, 0) + 1
+            headers.append(h if seen[h] == 1 else f"{h}_{seen[h]}")
+    else:
+        headers, data_rows = list(_CONTACT_FIELDS), rows
+    contacts, skipped, seen_emails = [], 0, set()
+    for row in data_rows:
+        low = {}
+        for i, value in enumerate(row):
+            key = headers[i] if i < len(headers) else f"column_{i+1}"
+            low[key] = (value or "").strip()
+        email = (low.get("email") or low.get("e-mail") or low.get("mail")
+                 or next((v for v in low.values() if "@" in v), "")).lower()
+        if not EMAIL_RE.match(email) or email in seen_emails:
+            skipped += 1
+            continue
+        contact = dict(email=email,
+                       name=low.get("name") or email.split("@")[0],
+                       company=low.get("company", ""),
+                       city=low.get("city", ""),
+                       country=low.get("country", ""))
+        for k, v in low.items():
+            if v:
+                contact[k] = v
+        contact["email"] = email
+        if not contact.get("name"):
+            contact["name"] = email.split("@")[0]
+        seen_emails.add(email)
+        contacts.append(contact)
+    return contacts, skipped, note
+
 def csv_safe_cell(value):
     """Neutralise spreadsheet formula injection in exported CSV (T19)."""
     text = "" if value is None else str(value)
@@ -626,24 +850,31 @@ def csv_safe_cell(value):
 
 def build_message(server, contact, template, reply_to=None):
     msg = EmailMessage()
-    from_email = server.get("from_email") or server.get("username", "")
-    from_name = personalise(server.get("from_name", ""), contact) or from_email
+    from_email = validate_email_address(
+        server.get("from_email") or server.get("username", ""),
+        "From email")
+    to_email = validate_email_address(contact.get("email", ""), "Recipient")
+    # T17: strip CR/LF from personalised header values so a contact
+    # field can never break (or inject into) a header.
+    def header_safe(value):
+        return re.sub(r"[\r\n]+", " ", str(value or "")).strip()
+    from_name = header_safe(personalise(server.get("from_name", ""), contact)) or from_email
     msg["From"] = formataddr((from_name, from_email))
-    msg["To"] = contact["email"]
-    # v1.3 deliverability headers: Reply-To (per template / campaign,
-    # defaulting to the sending server username) and List-Unsubscribe.
-    rt = (reply_to or (template or {}).get("reply_to") or from_email or "").strip()
-    if rt:
-        msg["Reply-To"] = rt
-    if from_email:
-        msg["List-Unsubscribe"] = f"<mailto:{from_email}>"
-    msg["Subject"] = personalise(template.get("subject", ""), contact)
-    body = personalise(template.get("body", ""), contact)
+    msg["To"] = to_email
+    rt_raw = (reply_to or (template or {}).get("reply_to") or from_email or "").strip()
+    if rt_raw:
+        msg["Reply-To"] = validate_email_address(rt_raw, "Reply-To")
+    msg["List-Unsubscribe"] = f"<mailto:{from_email}>"
+    msg["Subject"] = header_safe(personalise(template.get("subject", ""), contact))
     if (template.get("format") or "Plain text") == "HTML":
-        msg.set_content("This message requires an HTML mail reader.")
-        msg.add_alternative(body, subtype="html")
+        # T18: contact values escaped inside HTML; real text part.
+        body_html = personalise(template.get("body", ""), contact,
+                                escape_html=True)
+        msg.set_content(html_to_text(body_html) or
+                        "This message requires an HTML mail reader.")
+        msg.add_alternative(body_html, subtype="html")
     else:
-        msg.set_content(body)
+        msg.set_content(personalise(template.get("body", ""), contact))
     return msg
 
 def send_one(server, contact, template, reply_to=None):
@@ -699,6 +930,21 @@ class App(tk.Tk if tk is not None else object):
             self.send_state["stop"] = True
         self._flush_save(force=True)
         self.destroy()
+
+    def _guard_not_sending(self, action):
+        """Block data mutations while a campaign runs (T12)."""
+        if self.send_state.get("running"):
+            messagebox.showinfo(
+                APP_NAME, f"Stop the running campaign before you {action}.")
+            return False
+        return True
+
+    def _surface_save_problems(self):
+        for attr in ("save_error", "dpapi_warning"):
+            msg = getattr(self.store, attr, "")
+            if msg and getattr(self, "_warned_" + attr, "") != msg:
+                setattr(self, "_warned_" + attr, msg)
+                messagebox.showwarning(APP_NAME, msg)
 
     def _build_ui(self):
         top = ttk.Frame(self, padding=10)
@@ -779,10 +1025,14 @@ class App(tk.Tk if tk is not None else object):
             "official send limits.")
 
     def _backup_data(self):
-        try:
-            self.store.save()
-        except Exception:
-            pass
+        if not messagebox.askyesno(
+                APP_NAME, "The backup contains your SMTP servers "
+                "including passwords (DPAPI-encrypted on Windows, "
+                "plain text elsewhere). Keep it private and never "
+                "share or upload it.\n\nSave the backup?"):
+            return
+        self.store.save()
+        self._surface_save_problems()
         path = filedialog.asksaveasfilename(
             defaultextension=".json", filetypes=[("JSON backup", "*.json")],
             initialfile=f"mailforge-backup-{date.today().isoformat()}.json")
@@ -796,15 +1046,22 @@ class App(tk.Tk if tk is not None else object):
             messagebox.showerror(APP_NAME, f"Backup failed:\n{e}")
 
     def _restore_data(self):
+        if not self._guard_not_sending("restore a backup"):
+            return
         path = filedialog.askopenfilename(
             filetypes=[("JSON backup", "*.json"), ("All files", "*.*")])
         if not path:
             return
         try:
             with open(path, encoding="utf-8") as f:
-                json.load(f)
+                _loaded = json.load(f)
+            _normalised, _err = validate_data(_loaded)
+            if _err:
+                raise ValueError(_err)
         except Exception as e:
-            messagebox.showerror(APP_NAME, f"That file is not a valid backup:\n{e}")
+            messagebox.showerror(
+                APP_NAME, f"That file is not a valid MailForge backup:\n{e}"
+                "\n\nYour current data was not changed.")
             return
         if not messagebox.askyesno(
                 APP_NAME,
@@ -817,7 +1074,8 @@ class App(tk.Tk if tk is not None else object):
             safety = DATA_FILE + f".before-restore-{stamp}"
             if os.path.exists(DATA_FILE):
                 shutil.copyfile(DATA_FILE, safety)
-            shutil.copyfile(path, DATA_FILE)
+            with open(DATA_FILE, "w", encoding="utf-8") as f:
+                json.dump(_normalised, f, indent=1, ensure_ascii=False)
             self.store = Store()
             self._apply_theme()
             self.refresh_all()
@@ -827,6 +1085,7 @@ class App(tk.Tk if tk is not None else object):
             messagebox.showerror(APP_NAME, f"Restore failed:\n{e}")
 
     def refresh_all(self):
+        self._surface_save_problems()
         self._refresh_dashboard(); self._refresh_servers()
         self._refresh_lists(); self._refresh_templates()
         self._refresh_campaigns(); self._refresh_blacklist()
@@ -1003,14 +1262,21 @@ class App(tk.Tk if tk is not None else object):
             self.store.save(); self.refresh_all()
 
     def _edit_server(self):
+        if not self._guard_not_sending("edit a server"):
+            return
         s = self._selected_server()
         if not s:
             return
         dlg = ServerDialog(self, s)
         if dlg.result:
-            s.update(dlg.result); self.store.save(); self.refresh_all()
+            old = dict(s)
+            s.update(dlg.result)
+            self.store.migrate_counter_key(old, s)  # T7
+            self.store.save(); self.refresh_all()
 
     def _delete_server(self):
+        if not self._guard_not_sending("delete a server"):
+            return
         s = self._selected_server()
         if s and messagebox.askyesno(APP_NAME, f"Delete server {s.get('name')}?"):
             self.store.data["servers"] = [
@@ -1143,12 +1409,16 @@ class App(tk.Tk if tk is not None else object):
             self.refresh_all()
 
     def _delete_list(self):
+        if not self._guard_not_sending("delete a list"):
+            return
         lst = self._current_list()
         if lst and messagebox.askyesno(APP_NAME, f"Delete list {lst['name']}?"):
             self.store.data["lists"].remove(lst)
             self.store.save(); self.refresh_all()
 
     def _import_contacts(self):
+        if not self._guard_not_sending("import contacts"):
+            return
         lst = self._current_list()
         if not lst:
             messagebox.showinfo(APP_NAME, "Create a list first.")
@@ -1158,52 +1428,34 @@ class App(tk.Tk if tk is not None else object):
             filetypes=[("CSV / TXT", "*.csv *.txt"), ("All files", "*.*")])
         if not path:
             return
-        existing = {c["email"].lower() for c in lst["contacts"]}
-        added = skipped = 0
         try:
-            with open(path, newline="", encoding="utf-8-sig",
-                      errors="ignore") as f:
-                sample = f.read(4096); f.seek(0)
-                is_csv = "," in sample or ";" in sample
-                rows = []
-                if is_csv:
-                    try:
-                        dialect = csv.Sniffer().sniff(sample, delimiters=",;")
-                    except Exception:
-                        dialect = csv.excel
-                    rows = list(csv.DictReader(f, dialect=dialect))
-                else:
-                    rows = [dict(email=line.strip()) for line in f if line.strip()]
-            for row in rows:
-                low = {(k or "").strip().lower(): (v or "").strip()
-                       for k, v in row.items() if k}
-                email = (low.get("email") or low.get("e-mail") or
-                         low.get("mail") or next(
-                             (v for v in low.values() if "@" in v), "")).lower()
-                if not EMAIL_RE.match(email) or email in existing:
-                    skipped += 1; continue
-                contact = dict(email=email,
-                               name=low.get("name", "") or email.split("@")[0],
-                               company=low.get("company", ""),
-                               city=low.get("city", ""),
-                               country=low.get("country", ""))
-                contact.update(low)  # keep every CSV column for {placeholders}
-                contact["email"] = email
-                lst["contacts"].append(contact)
-                existing.add(email); added += 1
+            with open(path, "rb") as f:
+                raw = f.read()
+            parsed, skipped, note = parse_contacts(raw)
         except Exception as e:
             messagebox.showerror(APP_NAME, f"Import failed:\n{e}")
             return
+        # Transactional (T11): commit only after a clean parse.
+        existing = {c["email"].lower() for c in lst["contacts"]}
+        fresh = [c for c in parsed if c["email"] not in existing]
+        skipped += len(parsed) - len(fresh)
+        lst["contacts"].extend(fresh)
         self.store.save(); self.refresh_all()
-        messagebox.showinfo(APP_NAME, f"Imported {added} new contacts "
-                            f"({skipped} skipped: invalid or duplicate).")
+        messagebox.showinfo(
+            APP_NAME, f"Imported {len(fresh)} new contacts "
+            f"({skipped} skipped: invalid or duplicate)."
+            + (f"\n{note}" if note else ""))
 
     def _add_contact(self):
         lst = self._current_list()
         if not lst:
             return
         email = simpledialog.askstring(APP_NAME, "Email address:")
-        if email and EMAIL_RE.match(email.strip()):
+        if email and EMAIL_RE.match(email.strip()) and \
+                email.strip().lower() in {c["email"].lower()
+                                          for c in lst["contacts"]}:
+            messagebox.showinfo(APP_NAME, "That contact is already in the list.")
+        elif email and EMAIL_RE.match(email.strip()):
             lst["contacts"].append(dict(
                 email=email.strip().lower(),
                 name=email.split("@")[0], company="", city="", country=""))
@@ -1212,6 +1464,8 @@ class App(tk.Tk if tk is not None else object):
             messagebox.showerror(APP_NAME, "That does not look like a valid email.")
 
     def _remove_contact(self):
+        if not self._guard_not_sending("remove contacts"):
+            return
         lst = self._current_list()
         sel = self.contact_tree.selection()
         if lst and sel:
@@ -1346,6 +1600,8 @@ class App(tk.Tk if tk is not None else object):
             self.store.save(); self.refresh_all()
 
     def _edit_template(self):
+        if not self._guard_not_sending("edit a template"):
+            return
         t = self._selected_template()
         if not t:
             messagebox.showinfo(APP_NAME, "Select a template first."); return
@@ -1354,6 +1610,8 @@ class App(tk.Tk if tk is not None else object):
             t.update(dlg.result); self.store.save(); self.refresh_all()
 
     def _delete_template(self):
+        if not self._guard_not_sending("delete a template"):
+            return
         t = self._selected_template()
         if t and messagebox.askyesno(APP_NAME, f"Delete template {t.get('name')}?"):
             self.store.data["templates"].remove(t)
@@ -1376,6 +1634,8 @@ class App(tk.Tk if tk is not None else object):
         self.black_text.insert("1.0", "\n".join(self.store.data["blacklist"]))
 
     def _save_blacklist(self):
+        if not self._guard_not_sending("change the blacklist"):
+            return
         raw = self.black_text.get("1.0", "end").splitlines()
         self.store.data["blacklist"] = sorted(
             {x.strip().lower() for x in raw if x.strip()})
@@ -1461,10 +1721,14 @@ class App(tk.Tk if tk is not None else object):
         black = {b.lower() for b in self.store.data["blacklist"]}
         skip_black = self.store.data["settings"].get("skip_blacklist", True)
         sendable, n_black, n_invalid = [], 0, 0
+        seen = set()
         for c in lst.get("contacts", []):
             email = (c.get("email", "") or "").strip()
             if not EMAIL_RE.match(email):
                 n_invalid += 1; continue
+            if email.lower() in seen:  # duplicate row: never mail twice
+                continue
+            seen.add(email.lower())
             if skip_black and email.lower() in black:
                 n_black += 1; continue
             sendable.append(c)
@@ -1700,7 +1964,12 @@ class App(tk.Tk if tk is not None else object):
         # Group 4: batch pause after every batch_size sends.
         black = {b.lower() for b in self.store.data["blacklist"]}
         skip_black = self.store.data["settings"].get("skip_blacklist", True)
-        contacts = list(lst.get("contacts", []))
+        contacts, _seen = [], set()
+        for _c in lst.get("contacts", []):
+            _e = (_c.get("email", "") or "").strip().lower()
+            if _e in _seen:
+                continue
+            _seen.add(_e); contacts.append(_c)
         total = len(contacts); done = sent = failed = skipped = resumed = 0
         resume_emails = resume_emails or set()
         sendable, n_black, n_invalid = self._sendable_contacts(lst)
@@ -1903,6 +2172,8 @@ class App(tk.Tk if tk is not None else object):
         messagebox.showinfo(APP_NAME, f"Report saved:\n{path}")
 
     def _clear_log(self):
+        if not self._guard_not_sending("clear the log"):
+            return
         if messagebox.askyesno(APP_NAME, "Clear the whole send log? "
                                "Today's sent counts are kept separately, "
                                "so clearing the log does NOT reset them."):
@@ -1966,11 +2237,15 @@ class ServerDialog(tk.Toplevel if tk is not None else object):
         self.provider_box.grid(row=row, column=1, padx=8, pady=3); row += 1
         self.provider_box.bind("<<ComboboxSelected>>",
                                lambda e: self._on_provider_pick())
+        self._orig_password = (server or {}).get("password", "") or ""
         self._provider_manual = False
+        self._auto_caps = {}
+        self._last_host = self.entries["host"].get().strip().lower()
         self._provider = (server or {}).get("provider", "Custom / Own server")
         if self._provider in [p["name"] for p in PROVIDERS]:
             self.provider_var.set(self._provider)
-            self._provider_manual = True
+            # Not "manual": changing the host re-detects and refills
+            # caps (T14); an explicit picker choice sets manual.
         self.provider_label = ttk.Label(self, text="")
         self.provider_label.grid(row=row, column=0, columnspan=2, padx=8, pady=4); row += 1
         self.entries["host"].bind("<FocusOut>", lambda e: self._autodetect())
@@ -1996,26 +2271,40 @@ class ServerDialog(tk.Toplevel if tk is not None else object):
         self._provider_manual = True
         self._provider = p["name"]
         self.provider_label.config(text=f"Provider: {p['name']} - {p['notes']}")
+        self._monthly_limit = p.get("monthly")
         for key, val in (("daily_limit", p["daily"]),
                          ("per_minute", p["per_minute"])):
             e = self.entries[key]
             e.delete(0, "end")
             if val is not None:
                 e.insert(0, str(val))
+            self._auto_caps[key] = "" if val is None else str(val)
 
     def _autodetect(self):
-        # Group 4: do not overwrite an explicit tier pick.
+        # T14: refill caps when the host changed (Gmail -> Outlook
+        # must not keep 500/day), but never overwrite a cap the user
+        # typed themselves (differs from the last auto-filled value).
         if getattr(self, "_provider_manual", False):
             return
-        p = detect_provider(self.entries["host"].get(), self.entries["username"].get())
+        host = self.entries["host"].get().strip().lower()
+        host_changed = host != getattr(self, "_last_host", "")
+        p = detect_provider(host, self.entries["username"].get())
         self.provider_label.config(text=f"Provider: {p['name']} - {p['notes']}")
         if hasattr(self, "provider_var"):
             self.provider_var.set(p["name"])
-        if p["daily"] is not None and not self.entries["daily_limit"].get().strip():
-            self.entries["daily_limit"].insert(0, str(p["daily"]))
-        if p["per_minute"] and not self.entries["per_minute"].get().strip():
-            self.entries["per_minute"].insert(0, str(p["per_minute"]))
+        self._monthly_limit = p.get("monthly")
+        for key, val in (("daily_limit", p["daily"]),
+                         ("per_minute", p["per_minute"])):
+            e = self.entries[key]
+            current = e.get().strip()
+            auto_before = self._auto_caps.get(key)
+            if current == "" or (host_changed and current == auto_before):
+                e.delete(0, "end")
+                if val is not None:
+                    e.insert(0, str(val))
+                self._auto_caps[key] = "" if val is None else str(val)
         self._provider = p["name"]
+        self._last_host = host
 
     def _save(self):
         def num(key):
@@ -2040,19 +2329,31 @@ class ServerDialog(tk.Toplevel if tk is not None else object):
                     parent=self):
                 return
             allow_plain = True
+        from_email = self.entries["from_email"].get().strip()
+        if from_email:
+            try:
+                from_email = validate_email_address(from_email, "From email")
+            except ValueError as e:
+                messagebox.showerror(APP_NAME, str(e), parent=self)
+                return
         if getattr(self, "_provider_manual", False):
-            # Explicit tier: caps were filled on pick; keep them.
             pass
         else:
             self._autodetect()
+        password = self.entries["password"].get()
+        if not password and str(self._orig_password).startswith("DPAPI:"):
+            # T20: blank field because DPAPI could not decrypt here;
+            # never overwrite the stored value with blank.
+            password = self._orig_password
         self.result = dict(
             name=self.entries["name"].get().strip() or host,
             host=host, port=num("port") or 587,
             username=username,
-            password=self.entries["password"].get(),
-            from_email=self.entries["from_email"].get().strip(),
+            password=password,
+            from_email=from_email,
             from_name=self.entries["from_name"].get().strip(),
             daily_limit=num("daily_limit"), per_minute=num("per_minute"),
+            monthly_limit=getattr(self, "_monthly_limit", None),
             security=security, active=True, allow_plain_login=allow_plain,
             provider=getattr(self, "_provider", "Custom / Own server"))
         self.destroy()
@@ -2090,15 +2391,36 @@ class TemplateDialog(tk.Toplevel if tk is not None else object):
         if not self.name_e.get().strip():
             messagebox.showerror(APP_NAME, "Template name is required.", parent=self)
             return
+        reply = self.reply_e.get().strip()
+        if reply:
+            try:
+                reply = validate_email_address(reply, "Reply-To")
+            except ValueError as e:
+                messagebox.showerror(APP_NAME, str(e), parent=self)
+                return
         self.result = dict(name=self.name_e.get().strip(),
                            subject=self.subj_e.get(),
                            format=self.fmt.get(),
-                           reply_to=self.reply_e.get().strip(),
+                           reply_to=reply,
                            body=self.body.get("1.0", "end").rstrip())
         self.destroy()
 
 def main():
+    if tk is None:
+        print("MailForge Pro needs Tkinter (included with the "
+              "python.org installer).")
+        return
+    lock = acquire_single_instance()
+    if lock is None:
+        # T13: a second instance would clobber data / double-spend caps.
+        root = tk.Tk(); root.withdraw()
+        messagebox.showerror(
+            APP_NAME, "MailForge Pro is already running. "
+            "Use the open window instead of starting a second copy.")
+        root.destroy()
+        return
     app = App()
+    app._instance_lock = lock
     app.mainloop()
 
 if __name__ == "__main__":
