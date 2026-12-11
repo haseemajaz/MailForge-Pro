@@ -517,5 +517,67 @@ class TestPreflightAndWarmup(TempStoreCase):
         self.assertIn("Acme Ltd", msg.get_content())
 
 
+
+class TestSchemaV3AndAnalytics(TempStoreCase):
+    def test_v2_data_migrates_old_log_rows_tolerated(self):
+        v2 = {"schema_version": 2, "servers": [], "lists": [],
+              "templates": [], "campaigns": [], "blacklist": [],
+              "log": [{"time": "2026-12-01T10:00:00", "email": "a@b.co",
+                       "status": "sent"}]}
+        data, err = mf.validate_data(v2)
+        self.assertEqual(err, "")
+        self.assertEqual(data["schema_version"], 3)
+        self.assertEqual(data["log"][0]["campaign"], "")
+        self.assertIn("suppression", data)
+
+    def test_analytics_attribution(self):
+        log = [dict(status="sent", campaign="C1", template="T",
+                    variant="A", server="S1"),
+               dict(status="failed", campaign="C1", template="T",
+                    variant="B", server="S1"),
+               dict(status="sent", campaign="C1", template="T",
+                    variant="B", server="S2")]
+        stats = mf.log_analytics(log)
+        self.assertEqual(stats["total"]["sent"], 2)
+        self.assertEqual(stats["by_variant"]["B"]["failed"], 1)
+        self.assertEqual(stats["by_campaign"]["C1"]["sent"], 2)
+
+    def test_ab_variant_deterministic(self):
+        self.assertEqual(mf.ab_variant("a@example.com", "k"),
+                         mf.ab_variant("A@example.com", "k"))
+        variants = {mf.ab_variant(f"u{i}@example.com", "k")
+                    for i in range(100)}
+        self.assertEqual(variants, {"A", "B"})
+
+    def test_send_window(self):
+        import datetime as _dt
+        self.assertTrue(mf.in_send_window(
+            "09:00", "17:00", now=_dt.datetime(2026, 1, 1, 10, 0)))
+        self.assertFalse(mf.in_send_window(
+            "09:00", "17:00", now=_dt.datetime(2026, 1, 1, 20, 0)))
+        self.assertTrue(mf.in_send_window(
+            "22:00", "06:00", now=_dt.datetime(2026, 1, 1, 23, 0)))
+        self.assertTrue(mf.in_send_window("", ""))
+
+    def test_attachment_copy_hash_and_mime(self):
+        src = os.path.join(self.tmp.name, "notes.txt")
+        with open(src, "w") as f:
+            f.write("hello attachment")
+        dest = mf.copy_attachment(
+            src, dest_dir=os.path.join(self.tmp.name, "attachments"))
+        self.assertTrue(os.path.exists(dest))
+        self.assertIn("-", os.path.basename(dest))
+        srv = dict(username="me@example.com",
+                   from_email="me@example.com")
+        msg = mf.build_message(
+            srv, dict(email="you@example.com"),
+            dict(subject="Hi", body="B", format="Plain text"),
+            attachments=[dest])
+        parts = [p for p in msg.walk()
+                 if p.get_content_disposition() == "attachment"]
+        self.assertEqual(len(parts), 1)
+        self.assertIn(b"hello attachment", parts[0].get_payload(decode=True))
+
+
 if __name__ == "__main__":
     unittest.main()

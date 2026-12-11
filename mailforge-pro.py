@@ -365,7 +365,7 @@ def new_id(prefix=""):
 # ------------------------------------------------------------------
 # Local storage
 # ------------------------------------------------------------------
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3  # v1.5: log attribution (campaign/template/variant/server)
 
 def empty_data():
     return dict(schema_version=SCHEMA_VERSION,
@@ -524,10 +524,22 @@ def validate_data(loaded):
         if "batch_size" in camp and (not _is_int(camp["batch_size"])
                                      or camp["batch_size"] < 0):
             return None, "campaign 'batch_size' must be a whole number >= 0"
+        for key in ("subject_b", "schedule_at", "window_start",
+                    "window_end", "footer"):
+            if camp.get(key) is not None and not isinstance(camp[key], str):
+                return None, f"campaign '{key}' must be text"
+        if camp.get("attachments") is not None and (
+                not isinstance(camp["attachments"], list) or not all(
+                    isinstance(a, str) for a in camp["attachments"])):
+            return None, "campaign 'attachments' must be a list of paths"
     for row in base["log"]:
         for k, v in row.items():
             if isinstance(v, (dict, list)):
                 return None, f"log field '{k}' must be plain text"
+        # schema v3 attribution: old (v2) rows simply lack these
+        for key in ("campaign", "campaign_id", "template",
+                    "template_id", "variant"):
+            row.setdefault(key, "")
     # ids: assign UUIDs where missing/duplicated; names unique
     for key, prefix in (("servers", "s"), ("templates", "t"),
                         ("lists", "l"), ("campaigns", "c")):
@@ -1085,6 +1097,51 @@ def preflight_checks(lst, tpl, servers, sendable, n_suppressed=0,
                          "are used (by design)."))
     return checks
 
+def log_analytics(log):
+    """Local analytics from the send log (v1.5 C): counts by
+    campaign/template/variant/server/status. No tracking — this
+    only summarises what the app itself sent or failed to send.
+    A/B winner judging is manual: compare variant sent/failed."""
+    def bucket():
+        return dict(sent=0, failed=0, skipped=0, other=0)
+    result = dict(total=bucket(), by_campaign={}, by_template={},
+                  by_variant={}, by_server={})
+    for row in log or []:
+        status = str(row.get("status", ""))
+        kind = ("sent" if status == "sent" else
+                "failed" if status == "failed" else
+                "skipped" if status.startswith("skipped") else "other")
+        result["total"][kind] += 1
+        for field, group in (("campaign", "by_campaign"),
+                             ("template", "by_template"),
+                             ("variant", "by_variant"),
+                             ("server", "by_server")):
+            key = str(row.get(field, "") or "(none)")
+            result[group].setdefault(key, bucket())[kind] += 1
+    return result
+
+def copy_attachment(path, dest_dir=None):
+    """Copy an attachment into attachments/ under a hash name so
+    the campaign keeps working if the original moves (v1.5 C).
+    Returns the stored path. Refuses >20 MB single files."""
+    size = os.path.getsize(path)
+    if size > 20 * 1024 * 1024:
+        raise ValueError(
+            f"Attachment {os.path.basename(path)} is over 20 MB "
+            "and was refused.")
+    dest_dir = dest_dir or os.path.join(BASE_DIR, "attachments")
+    os.makedirs(dest_dir, exist_ok=True)
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(path))
+    dest = os.path.join(dest_dir, f"{digest.hexdigest()[:12]}-{safe}")
+    if os.path.abspath(path) != os.path.abspath(dest):
+        import shutil
+        shutil.copyfile(path, dest)
+    return dest
+
 def dedupe_servers(servers, counter_key):
     """Enabled servers with duplicate host+username counted once
     (they share one cap counter)."""
@@ -1383,12 +1440,13 @@ class App(tk.Tk if tk is not None else object):
         self._last_flush = time.time()  # T4: flush at least every ~5s
         self._progress_sets = {}  # O(1) resume marking (v1.5 B1)
         self._pending_suppress = []
-        self._auto_resume_pending = False
+        self._auto_resume_campaign = ""
         self._last_ui_refresh = 0.0
         self._build_ui()
         self.refresh_all()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(5000, self._periodic_flush)
+        self.after(30000, self._schedule_check)
 
     def _periodic_flush(self):
         # Time-based flush even between sends (v1.5 A): pending
@@ -1397,6 +1455,54 @@ class App(tk.Tk if tk is not None else object):
         try:
             self._flush_save()
             self.after(5000, self._periodic_flush)
+        except Exception:
+            pass
+
+    def _schedule_check(self):
+        """Fire due scheduled campaigns while the app is open;
+        prompt about missed ones; auto-resume capped campaigns
+        when capacity returns (v1.5 C)."""
+        try:
+            if not self.send_state.get("running"):
+                now = datetime.now()
+                for camp in list(self.store.data.get("campaigns", [])):
+                    when = str(camp.get("schedule_at") or "").strip()
+                    if not when:
+                        continue
+                    try:
+                        due = datetime.strptime(when, "%Y-%m-%d %H:%M")
+                    except ValueError:
+                        continue
+                    if due > now:
+                        continue
+                    camp["schedule_at"] = ""  # fire once
+                    self.store.save()
+                    self.camp_saved.set(camp["name"])
+                    self._load_campaign()
+                    if (now - due).total_seconds() > 900:
+                        if not messagebox.askyesno(
+                                APP_NAME,
+                                f"Campaign '{camp['name']}' was "
+                                f"scheduled for {when} while the app "
+                                "was closed/off. Send it now?"):
+                            continue
+                    self._start_send(auto=True)
+                    break
+                pending = getattr(self, "_auto_resume_campaign", "")
+                if pending and not self.send_state.get("running"):
+                    servers = [x for x in self.store.data["servers"]
+                               if x.get("active", True)]
+                    caps = [self.store.remaining(x) for x in servers]
+                    if servers and (any(c is None for c in caps)
+                                    or sum(c or 0 for c in caps) > 0):
+                        self._auto_resume_campaign = ""
+                        self.camp_saved.set(pending)
+                        self._load_campaign()
+                        self._start_send(auto=True)
+        except Exception:
+            pass
+        try:
+            self.after(30000, self._schedule_check)
         except Exception:
             pass
 
@@ -2797,6 +2903,10 @@ class App(tk.Tk if tk is not None else object):
         self.camp_saved = ttk.Combobox(saved, state="readonly", width=42)
         self.camp_saved.pack(side="left", padx=6)
         ttk.Button(saved, text="Load", command=self._load_campaign).pack(side="left")
+        ttk.Button(saved, text="Clone", command=self._clone_campaign).pack(side="left", padx=6)
+        ttk.Button(saved, text="Rename…", command=self._rename_campaign).pack(side="left")
+        ttk.Button(saved, text="Delete", style="Danger.TButton",
+                   command=self._delete_campaign).pack(side="left", padx=6)
         log_frame = ttk.Frame(parent)
         log_frame.pack(fill="both", expand=True)
         self.send_log = tk.Text(log_frame, height=10, wrap="word")
@@ -2869,8 +2979,66 @@ class App(tk.Tk if tk is not None else object):
         return sendable, n_black, n_invalid
 
     def _extra_campaign_fields(self, form, field, row):
-        """Bundle C fields (A/B, schedule, attachments) hook."""
-        self._extra_row = row
+        """Bundle C: A/B subject, attachments, scheduling."""
+        self.camp_subject_b = field(
+            row, "A/B subject B (optional):", ttk.Entry(form)); row += 1
+        self.camp_ab_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            form, text="A/B subject split (deterministic per contact; "
+            "judge the winner manually in Reports analytics — no "
+            "open/click tracking)",
+            variable=self.camp_ab_var).grid(
+                row=row, column=0, columnspan=2, sticky="w", pady=3)
+        row += 1
+        attach_frame = ttk.Frame(form)
+        self.camp_attachments = ttk.Entry(attach_frame)
+        self.camp_attachments.pack(side="left", fill="x", expand=True)
+        ttk.Button(attach_frame, text="Add file…",
+                   command=self._add_attachment).pack(side="left", padx=6)
+        field(row, "Attachments (; separated):", attach_frame); row += 1
+        self.camp_schedule = field(
+            row, "Schedule (YYYY-MM-DD HH:MM, blank = manual):",
+            ttk.Entry(form, width=22), sticky="w"); row += 1
+        window_frame = ttk.Frame(form)
+        self.camp_window_start = ttk.Entry(window_frame, width=8)
+        self.camp_window_start.pack(side="left")
+        ttk.Label(window_frame, text=" to ").pack(side="left")
+        self.camp_window_end = ttk.Entry(window_frame, width=8)
+        self.camp_window_end.pack(side="left")
+        ttk.Label(window_frame, text="  (HH:MM, blank = any time)",
+                  style="Muted.TLabel").pack(side="left")
+        field(row, "Send window:", window_frame, sticky="w"); row += 1
+        self.camp_auto_resume_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            form, text="Auto-resume when capacity returns after a "
+            "cap-out (app + PC must stay on)",
+            variable=self.camp_auto_resume_var).grid(
+                row=row, column=0, columnspan=2, sticky="w", pady=3)
+        row += 1
+        self._wrap_label(
+            form, "Scheduling only works while MailForge Pro is open "
+            "and the PC is on — it is not a background service.",
+            style="Muted.TLabel").grid(
+                row=row, column=0, columnspan=2, sticky="w", pady=2)
+        self._extra_row = row + 1
+
+    def _add_attachment(self):
+        path = filedialog.askopenfilename(title="Add attachment")
+        if not path:
+            return
+        try:
+            stored = copy_attachment(path)
+        except Exception as e:
+            messagebox.showerror(APP_NAME, str(e)); return
+        size = os.path.getsize(stored)
+        if size > 5 * 1024 * 1024:
+            messagebox.showwarning(
+                APP_NAME, "That attachment is over 5 MB — many "
+                "providers reject or clip large mail.")
+        current = self.camp_attachments.get().strip()
+        self.camp_attachments.delete(0, "end")
+        self.camp_attachments.insert(
+            0, (current + ";" if current else "") + stored)
 
     def _campaign_options(self):
         try:
@@ -2889,10 +3057,36 @@ class App(tk.Tk if tk is not None else object):
         return options
 
     def _extra_campaign_options(self):
-        return {}
+        attachments = []
+        for part in self.camp_attachments.get().split(";"):
+            part = part.strip()
+            if part:
+                attachments.append(part if os.path.isabs(part)
+                                   else os.path.join(BASE_DIR, part))
+        return dict(
+            subject_b=self.camp_subject_b.get().strip(),
+            ab_enabled=bool(self.camp_ab_var.get()
+                            and self.camp_subject_b.get().strip()),
+            attachments=attachments,
+            schedule_at=self.camp_schedule.get().strip(),
+            window_start=self.camp_window_start.get().strip(),
+            window_end=self.camp_window_end.get().strip(),
+            auto_resume=bool(self.camp_auto_resume_var.get()))
 
     def _load_extra_campaign(self, camp):
-        pass
+        self.camp_subject_b.delete(0, "end")
+        self.camp_subject_b.insert(0, camp.get("subject_b", ""))
+        self.camp_ab_var.set(bool(camp.get("ab_enabled")))
+        self.camp_attachments.delete(0, "end")
+        self.camp_attachments.insert(
+            0, ";".join(camp.get("attachments", [])))
+        self.camp_schedule.delete(0, "end")
+        self.camp_schedule.insert(0, camp.get("schedule_at", ""))
+        self.camp_window_start.delete(0, "end")
+        self.camp_window_start.insert(0, camp.get("window_start", ""))
+        self.camp_window_end.delete(0, "end")
+        self.camp_window_end.insert(0, camp.get("window_end", ""))
+        self.camp_auto_resume_var.set(bool(camp.get("auto_resume")))
 
     def _preflight(self):
         lst, tpl, _delay = self._campaign_inputs()
@@ -3110,6 +3304,52 @@ class App(tk.Tk if tk is not None else object):
             self.camp_auto_suppress_var.set(bool(c.get("auto_suppress")))
             self._load_extra_campaign(c)
 
+    def _saved_campaign(self):
+        return next((c for c in self.store.data["campaigns"]
+                     if c["name"] == self.camp_saved.get()), None)
+
+    def _clone_campaign(self):
+        if not self._guard_not_sending("clone a campaign"):
+            return
+        camp = self._saved_campaign()
+        if not camp:
+            messagebox.showinfo(APP_NAME, "Select a saved campaign first.")
+            return
+        clone = copy.deepcopy(camp)
+        clone["id"] = new_id("c")
+        clone["name"] = unique_name(
+            camp["name"] + " copy",
+            [c["name"] for c in self.store.data["campaigns"]])
+        clone["schedule_at"] = ""  # a clone never fires unexpectedly
+        self.store.data["campaigns"].append(clone)
+        self.store.save(); self.refresh_all()
+        messagebox.showinfo(APP_NAME, f"Cloned as '{clone['name']}'.")
+
+    def _rename_campaign(self):
+        if not self._guard_not_sending("rename a campaign"):
+            return
+        camp = self._saved_campaign()
+        if not camp:
+            messagebox.showinfo(APP_NAME, "Select a saved campaign first.")
+            return
+        name = simpledialog.askstring(
+            APP_NAME, "New campaign name:", initialvalue=camp["name"])
+        if name and name.strip():
+            camp["name"] = unique_name(
+                name.strip(),
+                [c["name"] for c in self.store.data["campaigns"]
+                 if c is not camp])
+            self.store.save(); self.refresh_all()
+
+    def _delete_campaign(self):
+        if not self._guard_not_sending("delete a campaign"):
+            return
+        camp = self._saved_campaign()
+        if camp and messagebox.askyesno(
+                APP_NAME, f"Delete campaign '{camp['name']}'?"):
+            self.store.data["campaigns"].remove(camp)
+            self.store.save(); self.refresh_all()
+
     # ---------------- Send engine (real SMTP, limits enforced) -----
     def _flush_save(self, force=False):
         # T4: flush when forced, every 20 rows, or ~5s since the last
@@ -3191,7 +3431,7 @@ class App(tk.Tk if tk is not None else object):
             self._progress_sets.pop((key, "sent_emails"), None)
             self._progress_sets.pop((key, "failed_emails"), None)
 
-    def _start_send(self):
+    def _start_send(self, auto=False):
         if self.send_state["running"]:
             messagebox.showinfo(APP_NAME, "A campaign is already running."); return
         lst, tpl, delay = self._campaign_inputs()
@@ -3225,7 +3465,9 @@ class App(tk.Tk if tk is not None else object):
         already = prog.get("sent_emails", []) if prog else []
         failed_before = prog.get("failed_emails", []) if prog else []
         if already or failed_before:
-            if messagebox.askyesno(
+            if auto:
+                resume_emails = {e.lower() for e in already}
+            elif messagebox.askyesno(
                     APP_NAME,
                     f"This campaign (same name, list and template) "
                     f"already sent to {len(already)} contact(s)"
@@ -3258,7 +3500,7 @@ class App(tk.Tk if tk is not None else object):
                 APP_NAME, "Preflight blocks this send:\n\n"
                 + "\n".join("✗ " + t for t in errors))
             return
-        if warnings and not messagebox.askyesno(
+        if warnings and not auto and not messagebox.askyesno(
                 APP_NAME, "Preflight warnings:\n\n"
                 + "\n".join("⚠ " + t for t in warnings)
                 + "\n\nSend anyway?"):
@@ -3270,6 +3512,8 @@ class App(tk.Tk if tk is not None else object):
         saved = next((c for c in self.store.data["campaigns"]
                       if c["name"] == camp_name), None)
         options["campaign_id"] = saved.get("id", "") if saved else ""
+        self._current_campaign_name = camp_name
+        self._current_auto_resume = bool(options.get("auto_resume"))
         self.send_state = dict(running=True, paused=False, stop=False)
         self._update_button_states()
         _reply_to = self.camp_reply.get().strip() if hasattr(self, "camp_reply") else ""
@@ -3518,8 +3762,12 @@ class App(tk.Tk if tk is not None else object):
             self.store.save(); self.refresh_all()
 
     def _maybe_auto_resume(self, capped_out):
-        # v1.5 C hook: overridden behaviour wired in Bundle C.
-        pass
+        if capped_out and getattr(self, "_current_auto_resume", False):
+            self._auto_resume_campaign = getattr(
+                self, "_current_campaign_name", "")
+            if self._auto_resume_campaign:
+                self._say("Cap-out auto-resume armed: will resume "
+                          "when capacity returns (app must stay open).")
 
     def _log_meta(self, options, tpl, variant=""):
         return dict(campaign=(options or {}).get("campaign_name", ""),
@@ -3575,8 +3823,10 @@ class App(tk.Tk if tk is not None else object):
             ("server", "Server", 130, "w", True),
             ("email", "Email", 220, "w", True),
             ("subject", "Subject", 260, "w", True),
-            ("status", "Status", 140, "w", False),
-            ("error", "Error", 280, "w", True)])
+            ("campaign", "Campaign", 130, "w", True),
+            ("variant", "Var", 45, "w", False),
+            ("status", "Status", 120, "w", False),
+            ("error", "Error", 220, "w", True)])
         frame.pack(fill="both", expand=True)
         self.log_empty = ttk.Label(
             self.tab_reports, style="Muted.TLabel",
@@ -3590,6 +3840,8 @@ class App(tk.Tk if tk is not None else object):
                    command=self._export_csv).pack(side="left", padx=6)
         ttk.Button(bar, text="Clear log", style="Danger.TButton",
                    command=self._clear_log).pack(side="left")
+        ttk.Button(bar, text="Analytics…",
+                   command=self._show_analytics).pack(side="left", padx=6)
 
     def _refresh_log(self):
         if not hasattr(self, "log_tree"):
@@ -3609,10 +3861,39 @@ class App(tk.Tk if tk is not None else object):
                    else "odd" if i % 2 else "even")
             self.log_tree.insert("", "end", tags=(tag,), values=(
                 r.get("time", ""), r.get("server", ""), r.get("email", ""),
-                r.get("subject", ""), status, r.get("error", "")))
+                r.get("subject", ""), r.get("campaign", ""),
+                r.get("variant", ""), status, r.get("error", "")))
         if hasattr(self, "log_empty"):
             self.log_empty.pack(anchor="w", pady=(4, 0)) \
                 if not _rows else self.log_empty.pack_forget()
+
+    def _show_analytics(self):
+        stats = log_analytics(self.store.data["log"])
+        lines = ["Local analytics (from your send log only — no "
+                 "tracking).", "",
+                 f"Total: {stats['total']['sent']} sent, "
+                 f"{stats['total']['failed']} failed, "
+                 f"{stats['total']['skipped']} skipped"]
+        for title, group in (("By campaign", "by_campaign"),
+                             ("By template", "by_template"),
+                             ("By A/B variant (judge manually)",
+                              "by_variant"),
+                             ("By server", "by_server")):
+            lines += ["", title + ":"]
+            for key in sorted(stats[group]):
+                b = stats[group][key]
+                lines.append(f"  {key}: {b['sent']} sent, "
+                             f"{b['failed']} failed, "
+                             f"{b['skipped']} skipped")
+        dlg = tk.Toplevel(self); dlg.title("Analytics")
+        dlg.configure(background=self._palette["bg"])
+        body = tk.Text(dlg, width=72, height=24, wrap="word")
+        body.pack(fill="both", expand=True, padx=8, pady=8)
+        self._register_text(body)
+        body.insert("1.0", "\n".join(lines)); body.config(state="disabled")
+        ttk.Button(dlg, text="Close", style="Primary.TButton",
+                   command=dlg.destroy).pack(pady=6)
+        self._setup_dialog(dlg)
 
     def _export_csv(self):
         path = filedialog.asksaveasfilename(
@@ -3623,10 +3904,13 @@ class App(tk.Tk if tk is not None else object):
         with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
             w.writerow([f"MailForge Pro report - {APP_COPYRIGHT}"])
-            w.writerow(["time", "server", "email", "subject", "status", "error"])
+            w.writerow(["time", "server", "email", "subject", "campaign",
+                        "template", "variant", "status", "error"])
             for r in self.store.data["log"]:
                 w.writerow([csv_safe_cell(r.get(k, "")) for k in
-                            ("time", "server", "email", "subject", "status", "error")])
+                            ("time", "server", "email", "subject",
+                             "campaign", "template", "variant",
+                             "status", "error")])
         messagebox.showinfo(APP_NAME, f"Report saved:\n{path}")
 
     def _clear_log(self):
