@@ -1442,5 +1442,137 @@ class TestBundleB17(TempStoreCase):
         self.assertIn("CC", err)
 
 
+class TestBundleC17(TempStoreCase):
+    """v1.7 C: dry-run simulation (M8), DNS accuracy + alignment
+    (M7), effective capacity (M9), analytics recipients/dates (M11)."""
+
+    def test_domain_aligns_label_boundary(self):
+        self.assertTrue(mf.domain_aligns("mail.example.com",
+                                         "example.com"))
+        self.assertTrue(mf.domain_aligns("example.com", "example.com"))
+        self.assertFalse(mf.domain_aligns("notexample.com",
+                                          "example.com"))
+        self.assertFalse(mf.domain_aligns("example.com.evil.com",
+                                          "example.com"))
+        srv = dict(name="S", host="notexample.com", provider="",
+                   username="a@other.com", from_email="a@example.com",
+                   active=True)
+        checks = mf.preflight_checks(
+            dict(name="L"), dict(subject="Hi", body="x"),
+            [srv], [dict(email="a@example.com")])
+        self.assertTrue(any("verify SPF/DKIM" in t for _l, t in checks))
+
+    def test_dns_checklist_provider_accurate(self):
+        ses = mf.dns_checklist("example.com",
+                               "Amazon SES (production)", "")
+        self.assertNotIn("include:amazonses.com", ses)
+        self.assertIn("MAIL FROM", ses)
+        sg = mf.dns_checklist("example.com", "SendGrid", "")
+        self.assertNotIn("include:sendgrid.net", sg)
+        self.assertIn("CNAME", sg)
+        mg = mf.dns_checklist("example.com", "Mailgun", "")
+        self.assertNotIn("include:mailgun.org", mg)
+        gw = mf.dns_checklist("example.com", "Google Workspace", "")
+        self.assertIn("include:_spf.google.com", gw)
+        self.assertIn("Create dmarc@example.com first", gw)
+        # Per-server checklist covers each From domain (M7).
+        text = mf.dns_checklist_for_servers([
+            dict(name="A", provider="Google Workspace", host="",
+                 from_email="a@one.example", active=True),
+            dict(name="B", provider="SendGrid", host="",
+                 from_email="b@two.example", active=True),
+            dict(name="Off", provider="Gmail (free)", host="",
+                 from_email="c@three.example", active=False)])
+        self.assertIn("one.example", text)
+        self.assertIn("two.example", text)
+        self.assertNotIn("three.example", text)
+
+    def test_simulate_campaign_resume_cap_window_attachments(self):
+        store = mf.Store.__new__(mf.Store)
+        store.data = mf.empty_data()
+        srv = dict(name="S", host="smtp.example.com", port=587,
+                   username="a@example.com", from_email="a@example.com",
+                   provider="Gmail (free)", daily_limit=2,
+                   active=True, id="s1")
+        store.data["servers"] = [srv]
+        store._today_cache = {}
+        sendable = [dict(email="a@example.com"),
+                    dict(email="b@example.com"),
+                    dict(email="c@example.com")]
+        options = dict(cc=["cc@example.com"], delay=0)
+        sim = mf.simulate_campaign(
+            store, sendable, options, [srv],
+            already_sent=["a@example.com"],
+            window_start="00:00", window_end="23:59")
+        # Resume skips a@; per-message 2 recipients, cap 2 left ->
+        # only one of b@/c@ fits whole-message (H2).
+        self.assertEqual(sim["already_sent"], 1)
+        self.assertEqual(sim["pending"], 2)
+        self.assertEqual(sim["per_message"], 2)
+        self.assertEqual(sim["would_send"], 1)
+        self.assertEqual(sim["would_pause"], 1)
+        self.assertTrue(sim["in_window"])
+        # Outside the window nothing would send now.
+        sim2 = mf.simulate_campaign(
+            store, sendable, options, [srv],
+            window_start="00:00", window_end="00:01",
+            now=mf.datetime(2026, 12, 12, 12, 0))
+        self.assertFalse(sim2["in_window"])
+        # Missing attachment reported.
+        sim3 = mf.simulate_campaign(
+            store, sendable, dict(options, attachments=["/no/such/file.pdf"]),
+            [srv])
+        self.assertEqual(sim3["missing_attachments"],
+                         ["/no/such/file.pdf"])
+        summary = mf.dry_run_summary(
+            sendable, 0, 0, options, simulation=sim)
+        self.assertIn("Already sent (resume skips them): 1", summary)
+        self.assertIn("would auto-pause at the cap: 1", summary)
+
+    def test_effective_capacity_summary(self):
+        store = mf.Store.__new__(mf.Store)
+        store.data = mf.empty_data()
+        store._today_cache = {}
+        warm = dict(name="W", host="h", username="u", provider="",
+                    daily_limit=100, warmup_start_cap=10,
+                    warmup_daily_increase=5,
+                    warmup_start="2026-12-10", active=True, id="w")
+        off = dict(name="Off", host="h2", username="u2", provider="",
+                   daily_limit=50, active=False, id="o")
+        uncapped = dict(name="U", host="h3", username="u3", provider="",
+                        daily_limit=None, active=True, id="u")
+        cap, left, excluded = mf.effective_capacity_summary(
+            [warm, off, uncapped], store)
+        # Warm-up on 2026-12-12: 10 + 2*5 = 20 effective, not 100.
+        self.assertEqual(cap, 20)
+        self.assertIn("Off (disabled)", excluded)
+        self.assertIn("U (no fixed cap)", excluded)
+
+    def test_analytics_recipients_and_date_validation(self):
+        log = [
+            dict(time="2026-12-01T10:00:00", status="sent",
+                 campaign="C", campaign_id="c1", template="T",
+                 variant="A", server="S", recipient_count=3),
+            dict(time="2026-12-01T10:01:00", status="failed",
+                 campaign="C", campaign_id="c1", template="T",
+                 variant="A", server="S"),
+            dict(time="2026-12-02T10:00:00", status="paused-cap",
+                 campaign="C", campaign_id="c1", template="T",
+                 variant="A", server="S"),
+        ]
+        stats = mf.log_analytics(log)
+        # Sent counts recipients (3), not messages (1).
+        self.assertEqual(stats["total"]["sent"], 3)
+        self.assertEqual(stats["total"]["failed"], 1)
+        self.assertEqual(stats["total"]["other"], 1)
+        ranged = mf.log_analytics(log, date_from="2026-12-02")
+        self.assertEqual(ranged["total"]["sent"], 0)
+        self.assertEqual(ranged["total"]["other"], 1)
+        with self.assertRaises(ValueError):
+            mf.log_analytics(log, date_from="Dec 2026")
+        with self.assertRaises(ValueError):
+            mf.log_analytics(log, date_to="2026-13-01")
+
+
 if __name__ == "__main__":
     unittest.main()

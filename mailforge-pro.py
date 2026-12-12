@@ -1316,6 +1316,42 @@ def full_daily_capacity(servers, today=None):
                 pass
     return total
 
+def domain_aligns(host, domain):
+    """Label-boundary domain match (v1.7 M7): 'mail.example.com'
+    aligns with 'example.com', but 'notexample.com' does NOT
+    (the old endswith check said it did)."""
+    host = str(host or "").strip().lower()
+    domain = str(domain or "").strip().lower().lstrip(".")
+    return bool(domain) and (host == domain
+                             or host.endswith("." + domain))
+
+
+def effective_capacity_summary(servers, store):
+    """One effective-capacity helper (v1.7 M9): warm-up-aware
+    caps, deduplicated counters, disabled and uncapped servers
+    listed as exclusions instead of folded in silently.
+    Returns (total_cap, total_left, excluded_labels)."""
+    seen, total_cap, total_left = set(), 0, 0
+    excluded = []
+    for srv in servers or []:
+        name = srv.get("name", "")
+        if not srv.get("active", True):
+            excluded.append(f"{name} (disabled)")
+            continue
+        key = store._counter_key(srv)
+        if key in seen:
+            continue
+        seen.add(key)
+        cap = effective_daily_limit(srv)
+        if cap is None:
+            excluded.append(f"{name} (no fixed cap)")
+            continue
+        total_cap += int(cap)
+        left = store.remaining(srv)
+        total_left += int(left or 0)
+    return total_cap, total_left, excluded
+
+
 def preflight_checks(lst, tpl, servers, sendable, n_suppressed=0,
                      n_invalid=0, footer="", attachments=None,
                      remaining_total=None, subject_b="",
@@ -1362,7 +1398,7 @@ def preflight_checks(lst, tpl, servers, sendable, n_suppressed=0,
             "@", 1)[-1].lower()
         host = str(srv.get("host") or "").lower()
         if user_domain != from_domain and \
-                not host.endswith(from_domain):
+                not domain_aligns(host, from_domain):
             checks.append(("warn",
                            f"From domain @{from_domain} differs from "
                            f"server '{srv.get('name','')}' login/host "
@@ -1525,6 +1561,16 @@ def log_analytics(log, date_from="", date_to="",
     result = dict(total=bucket(), by_campaign={}, by_template={},
                   by_variant={}, by_server={},
                   by_campaign_variant={})
+    # v1.7 M11: an invalid date filter used to silently filter
+    # by string compare — reject it loudly instead.
+    for _label, _value in (("date_from", date_from),
+                           ("date_to", date_to)):
+        if _value:
+            try:
+                date.fromisoformat(str(_value))
+            except ValueError:
+                raise ValueError(
+                    f"{_label} {_value!r} is not a valid YYYY-MM-DD date")
     campaign_names = campaign_names or {}
     for row in log or []:
         day = str(row.get("time", ""))[:10]
@@ -1541,7 +1587,10 @@ def log_analytics(log, date_from="", date_to="",
         kind = ("sent" if status == "sent" else
                 "failed" if status == "failed" else
                 "skipped" if status.startswith("skipped") else "other")
-        result["total"][kind] += 1
+        # v1.7 M11: counts are RECIPIENTS, not messages — a row
+        # with CC/BCC counts its accepted recipients.
+        count = max(1, int(row.get("recipient_count") or 1))
+        result["total"][kind] += count
         camp_key = str(row.get("campaign_id") or
                        row.get("campaign") or "(none)")
         camp_label = campaign_names.get(
@@ -1556,13 +1605,13 @@ def log_analytics(log, date_from="", date_to="",
                  str(row.get("server") or "(none)"))):
             entry = result[group].setdefault(key, bucket())
             entry["label"] = label
-            entry[kind] += 1
+            entry[kind] += count
         variant = str(row.get("variant") or "(none)")
         cross = result["by_campaign_variant"].setdefault(
             f"{camp_key}|{variant}", bucket())
         cross["label"] = camp_label
         cross["variant"] = variant
-        cross[kind] += 1
+        cross[kind] += count
     return result
 
 def relative_attachment_path(path, base_dir=None):
@@ -2446,21 +2495,49 @@ def scan_placeholders(texts, contacts):
             fallback[key] = fallback.get(key, 0) + 1
     return unknown, fallback
 
+# SPF includes that really exist (v1.7 M7). SES, SendGrid and
+# Mailgun are NOT here: SES authenticates via DKIM + a custom
+# MAIL FROM subdomain, SendGrid/Mailgun via CNAME domain
+# authentication — none of them has an SPF include to add to
+# your domain's SPF record, and the old includes were wrong.
 _SPF_INCLUDES = {
     "Gmail (free)": "_spf.google.com",
     "Google Workspace": "_spf.google.com",
     "Google Workspace (trial)": "_spf.google.com",
     "Outlook.com": "spf.protection.outlook.com",
     "Microsoft 365 / Outlook": "spf.protection.outlook.com",
-    "Amazon SES (sandbox)": "amazonses.com",
-    "Amazon SES (production)": "amazonses.com",
-    "SendGrid (free trial)": "sendgrid.net",
-    "SendGrid": "sendgrid.net",
-    "Mailgun (free)": "mailgun.org",
-    "Mailgun": "mailgun.org",
     "SMTP2GO (free)": "spf.smtp2go.com",
     "Zoho Mail": "zohomail.com",
     "Yahoo Mail": "_spf.mail.yahoo.com",
+}
+
+_DNS_PROVIDER_NOTES = {
+    "Amazon SES (sandbox)": (
+        "SES has NO SPF include for your domain: set up Easy DKIM "
+        "(CNAME records shown in the SES console) and a custom "
+        "MAIL FROM subdomain — the MAIL FROM SPF record lives on "
+        "that subdomain, not on your main domain."),
+    "Amazon SES (production)": (
+        "SES has NO SPF include for your domain: set up Easy DKIM "
+        "(CNAME records shown in the SES console) and a custom "
+        "MAIL FROM subdomain — the MAIL FROM SPF record lives on "
+        "that subdomain, not on your main domain."),
+    "SendGrid (free trial)": (
+        "SendGrid domain authentication is CNAME-based (Settings > "
+        "Sender Authentication in the SendGrid console) — there "
+        "is no SPF include to add; the CNAMEs cover SPF alignment."),
+    "SendGrid": (
+        "SendGrid domain authentication is CNAME-based (Settings > "
+        "Sender Authentication in the SendGrid console) — there "
+        "is no SPF include to add; the CNAMEs cover SPF alignment."),
+    "Mailgun (free)": (
+        "Mailgun domain verification is CNAME/TXT-based (Sending > "
+        "Domains in the Mailgun console) — add exactly the records "
+        "Mailgun shows; there is no SPF include to add."),
+    "Mailgun": (
+        "Mailgun domain verification is CNAME/TXT-based (Sending > "
+        "Domains in the Mailgun console) — add exactly the records "
+        "Mailgun shows; there is no SPF include to add."),
 }
 
 def dns_checklist(domain, provider_name="", server_host=""):
@@ -2469,8 +2546,25 @@ def dns_checklist(domain, provider_name="", server_host=""):
     or network code — you check/publish these at your DNS host."""
     domain = str(domain or "").strip().lower() or "your-domain.example"
     include = _SPF_INCLUDES.get(provider_name)
-    spf = (f"v=spf1 include:{include} -all" if include else
-           "v=spf1 include:YOUR-PROVIDER-SPF-INCLUDE -all")
+    note = _DNS_PROVIDER_NOTES.get(provider_name)
+    if note:
+        spf_lines = [
+            "   This provider has NO SPF include for your domain:",
+            f"   {note}",
+        ]
+    elif include:
+        spf_lines = [
+            f"   Value: v=spf1 include:{include} -all",
+            "   One SPF record only; merge includes if you use several",
+            "   senders. End with -all (hard fail) once confident.",
+        ]
+    else:
+        spf_lines = [
+            "   Value: v=spf1 include:YOUR-PROVIDER-SPF-INCLUDE -all",
+            "   (Fill in your provider's published SPF include; one",
+            "   SPF record only — merge includes if you use several",
+            "   senders.)",
+        ]
     lines = [
         f"Deliverability DNS checklist for {domain}",
         "(MailForge does not look up DNS — verify/publish these",
@@ -2478,9 +2572,7 @@ def dns_checklist(domain, provider_name="", server_host=""):
         "",
         "1. SPF — authorises your provider to send for the domain.",
         f"   Host: {domain}   Type: TXT",
-        f"   Value: {spf}",
-        "   One SPF record only; merge includes if you use several",
-        "   senders. End with -all (hard fail) once confident.",
+    ] + spf_lines + [
         "",
         "2. DKIM — cryptographic signature; your provider generates",
         "   the key and selector in its admin console.",
@@ -2491,6 +2583,8 @@ def dns_checklist(domain, provider_name="", server_host=""):
         "3. DMARC — policy + reporting, aligned with SPF/DKIM.",
         f"   Host: _dmarc.{domain}   Type: TXT",
         f"   Value: v=DMARC1; p=none; rua=mailto:dmarc@{domain}",
+        "   (Create dmarc@%s first, or use a mailbox you already "
+        "monitor — the reports go there.)" % domain,
         "   Start p=none, read reports, then tighten to",
         "   p=quarantine and finally p=reject.",
         "",
@@ -2515,21 +2609,155 @@ def dns_checklist(domain, provider_name="", server_host=""):
     ]
     return "\n".join(lines)
 
-def dry_run_summary(sendable, n_suppressed, n_invalid, options=None,
-                    remaining_total=None):
-    """Dry-run simulation (v1.6 C): counts only — no SMTP
-    connection, no cap use, no progress marking."""
+def dns_checklist_for_servers(servers):
+    """One DNS checklist section per enabled server (v1.7 M7):
+    each server authenticates its own From domain, so a rotation
+    pool needs a checklist per server, not just the first."""
+    enabled = [x for x in (servers or []) if x.get("active", True)]
+    if not enabled:
+        return dns_checklist("", "", "")
+    parts = []
+    for srv in enabled:
+        from_addr = str(srv.get("from_email") or
+                        srv.get("username") or "")
+        domain = from_addr.rsplit("@", 1)[-1] if "@" in from_addr else ""
+        parts.append(
+            f"--- Server '{srv.get('name', '')}' "
+            f"({srv.get('provider', '')}) ---\n"
+            + dns_checklist(domain, srv.get("provider", ""),
+                            srv.get("host", "")))
+    return "\n\n".join(parts)
+
+
+def simulate_campaign(store, sendable, options, servers,
+                      already_sent=(), window_start="", window_end="",
+                      now=None):
+    """Read-only simulation of the worker's selection logic (v1.7
+    M8): resume state, whole-message cap fit (H2), send window,
+    attachment existence and ETA. Nothing is mutated — no SMTP,
+    no cap use, no progress marking. Returns a dict."""
     options = options or {}
+    already = {str(e).lower() for e in already_sent or ()}
+    pending = [c for c in sendable
+               if str(c.get("email", "")).lower() not in already]
     cc = options.get("cc") or []
     bcc = options.get("bcc") or []
     per_message = 1 + len(cc) + len(bcc)
-    recipients = len(sendable) * per_message
+    deduped = dedupe_servers(servers, store._counter_key)
+    # Worker-style assignment, read-only: a message goes to the
+    # first enabled server whose remaining cap covers the WHOLE
+    # message (To + CC + BCC); uncapped servers always fit.
+    left = {}
+    for srv in deduped:
+        if srv.get("active", True):
+            left[id(srv)] = store.remaining(srv)
+    would_send = would_pause = 0
+    for _c in pending:
+        placed = False
+        for srv in deduped:
+            if not srv.get("active", True):
+                continue
+            rem = left[id(srv)]
+            if rem is None or rem >= per_message:
+                if rem is not None:
+                    left[id(srv)] = rem - per_message
+                placed = True
+                break
+        if placed:
+            would_send += 1
+        else:
+            would_pause += 1
     domains = {}
-    for c in sendable:
+    for c in pending:
         d = str(c.get("email", "")).rsplit("@", 1)[-1].lower()
         domains[d] = domains.get(d, 0) + 1
     variant_a = variant_b = 0
     if options.get("ab_enabled") and options.get("subject_b"):
+        for c in pending:
+            if ab_variant(c.get("email", ""),
+                          options.get("campaign_id") or
+                          options.get("campaign_name", "")) == "A":
+                variant_a += 1
+            else:
+                variant_b += 1
+    missing = [a for a in options.get("attachments") or []
+               if not os.path.exists(resolve_attachment_path(a))]
+    _attach_bytes = 0
+    for _p in dict.fromkeys(options.get("attachments") or []):
+        try:
+            _attach_bytes += os.path.getsize(resolve_attachment_path(_p))
+        except OSError:
+            pass
+    _window_minutes = None
+    if window_start and window_end:
+        try:
+            def _mins(v):
+                _h, _m = str(v).split(":")
+                return int(_h) * 60 + int(_m)
+            _window_minutes = (_mins(window_end) - _mins(window_start)) \
+                % (24 * 60) or None
+        except Exception:
+            _window_minutes = None
+    _pm = max([int(s["per_minute"]) for s in deduped
+               if s.get("per_minute")] or [0]) or None
+    _finite = [v for v in left.values() if v is not None]
+    _remaining_total = None if any(v is None for v in left.values()) \
+        else sum(_finite)
+    _share = (max(domains.values()) / len(pending)) if pending else 0
+    days, eta = capacity_plan(
+        len(pending), _remaining_total, full_daily_capacity(deduped),
+        delay=options.get("delay", 0), per_minute_total=_pm,
+        domain_delay=options.get("domain_delay", 0),
+        max_domain_share=_share, window_minutes=_window_minutes,
+        attachment_bytes=_attach_bytes,
+        recipients_per_message=per_message)
+    return dict(pending=len(pending),
+                already_sent=len(sendable) - len(pending),
+                would_send=would_send, would_pause=would_pause,
+                per_message=per_message,
+                recipients=len(pending) * per_message,
+                in_window=in_send_window(window_start, window_end,
+                                         now=now),
+                window_start=window_start, window_end=window_end,
+                missing_attachments=missing,
+                remaining_total=_remaining_total,
+                days=days, eta_minutes=eta,
+                variant_a=variant_a, variant_b=variant_b,
+                domains=len(domains),
+                largest_domain=max(domains.values()) if domains else 0)
+
+
+def dry_run_summary(sendable, n_suppressed, n_invalid, options=None,
+                    remaining_total=None, simulation=None):
+    """Dry-run report (v1.6 C, true simulation v1.7 M8): with a
+    simulation dict it reports would-send / would-pause / ETA /
+    window / missing attachments; without one it reports the
+    plain counts (legacy callers). No SMTP, no cap use, no
+    progress marking either way."""
+    options = options or {}
+    cc = options.get("cc") or []
+    bcc = options.get("bcc") or []
+    per_message = 1 + len(cc) + len(bcc)
+    if simulation is not None:
+        sendable_n = simulation["pending"]
+        recipients = simulation["recipients"]
+        per_message = simulation["per_message"]
+        n_domains = simulation["domains"]
+        largest = simulation["largest_domain"]
+    else:
+        sendable_n = len(sendable)
+        recipients = len(sendable) * per_message
+        domains = {}
+        for c in sendable:
+            d = str(c.get("email", "")).rsplit("@", 1)[-1].lower()
+            domains[d] = domains.get(d, 0) + 1
+        n_domains = len(domains)
+        largest = max(domains.values()) if domains else 0
+    variant_a = variant_b = 0
+    if simulation is not None:
+        variant_a, variant_b = (simulation["variant_a"],
+                                simulation["variant_b"])
+    elif options.get("ab_enabled") and options.get("subject_b"):
         for c in sendable:
             if ab_variant(c.get("email", ""),
                           options.get("campaign_id") or
@@ -2541,22 +2769,54 @@ def dry_run_summary(sendable, n_suppressed, n_invalid, options=None,
         "DRY RUN — nothing was sent, no SMTP connection was made,",
         "no cap was used and no resume progress was marked.",
         "",
-        f"Sendable messages: {len(sendable)}",
+        f"Sendable messages: {sendable_n}",
         f"Recipients counting CC/BCC: {recipients} "
         f"({per_message} per message)",
         f"Suppressed skipped: {n_suppressed}",
         f"Invalid skipped: {n_invalid}",
-        f"Recipient domains: {len(domains)}"
-        + (f" (largest: {max(domains.values())} at one domain)"
-           if domains else ""),
+        f"Recipient domains: {n_domains}"
+        + (f" (largest: {largest} at one domain)" if n_domains else ""),
     ]
+    if simulation is not None:
+        if simulation["already_sent"]:
+            lines.append(
+                f"Already sent (resume skips them): "
+                f"{simulation['already_sent']}")
+        if not simulation["in_window"]:
+            lines.append(
+                f"OUTSIDE the send window "
+                f"{simulation['window_start']}–{simulation['window_end']} "
+                "— the worker would wait, not send.")
+        if simulation["missing_attachments"]:
+            lines.append(
+                "MISSING attachments (send would be blocked): "
+                + ", ".join(_clean_attachment_name(a) for a in
+                            simulation["missing_attachments"]))
+        if simulation["would_pause"]:
+            lines.append(
+                f"Would send now: {simulation['would_send']}; "
+                f"would auto-pause at the cap: "
+                f"{simulation['would_pause']} message(s).")
+        else:
+            lines.append(
+                f"Would send now: {simulation['would_send']} "
+                "(fits today's remaining capacity).")
+        if simulation["days"]:
+            lines.append(
+                f"Estimated: ~{simulation['eta_minutes']:.0f} min to "
+                f"send, {simulation['days']} day(s) at full capacity.")
     if variant_a or variant_b:
         lines.append(f"A/B split: A={variant_a}, B={variant_b}")
-    if remaining_total is not None:
+    if remaining_total is not None and simulation is None:
         lines.append(
             f"Capped capacity remaining today: {remaining_total} — "
             + ("fits." if remaining_total >= recipients
                else "does NOT fit; campaign would auto-pause."))
+    if simulation is not None and \
+            simulation["remaining_total"] is not None:
+        lines.append(
+            "Capped capacity remaining today: "
+            f"{simulation['remaining_total']}")
     if options.get("attachments"):
         lines.append("Attachments: " + ", ".join(
             _clean_attachment_name(a)
@@ -2823,6 +3083,7 @@ class App(tk.Tk if tk is not None else object):
             if not self.send_state.get("running") \
                     and not self._aux_running():
                 now = datetime.now()
+                due_camps = []
                 for camp in list(self.store.data.get("campaigns", [])):
                     when = str(camp.get("schedule_at") or "").strip()
                     if not when:
@@ -2838,27 +3099,61 @@ class App(tk.Tk if tk is not None else object):
                         continue
                     if time.time() < self._schedule_retry_after.get(key, 0):
                         continue
-                    self.camp_saved.set(camp["name"])
-                    self._load_campaign()
-                    if (now - due).total_seconds() > 900:
-                        if not messagebox.askyesno(
-                                APP_NAME,
-                                f"Campaign '{camp['name']}' was "
-                                f"scheduled for {when} while the app "
-                                "was closed/off. Send it now?"):
-                            self._schedule_declined.add(key)
+                    due_camps.append((camp, when, due, key))
+                if due_camps:
+                    # Never clobber unsaved form edits (v1.7 M4):
+                    # surface the due campaigns and retry later.
+                    if self._form_dirty():
+                        names = ", ".join(
+                            f"'{c['name']}' ({w})"
+                            for c, w, _d, _k in due_camps)
+                        self._set_schedule_notice(
+                            f"Scheduled campaign(s) due: {names} — "
+                            "your unsaved campaign edits were kept; "
+                            "load one from Campaigns to send it.")
+                        for _c, _w, _d, key in due_camps:
+                            self._schedule_retry_after[key] = \
+                                time.time() + 300
+                    else:
+                        camp, when, due, key = due_camps[0]
+                        self.camp_saved.set(camp["name"])
+                        self._load_campaign()
+                        if (now - due).total_seconds() > 900:
+                            if not messagebox.askyesno(
+                                    APP_NAME,
+                                    f"Campaign '{camp['name']}' was "
+                                    f"scheduled for {when} while the app "
+                                    "was closed/off. Send it now?"):
+                                self._schedule_declined.add(key)
+                                # Offer to clear it (v1.7 M4): a
+                                # declined schedule no longer stays
+                                # armed for the whole session.
+                                if messagebox.askyesno(
+                                        APP_NAME,
+                                        "Clear this schedule so it "
+                                        "doesn't ask again?"):
+                                    camp["schedule_at"] = ""
+                                    self.store.save()
+                                    self._set_schedule_notice(
+                                        f"Schedule cleared for "
+                                        f"'{camp['name']}'.")
+                                else:
+                                    self._set_schedule_notice(
+                                        f"Scheduled campaign "
+                                        f"'{camp['name']}' ({when}) was "
+                                        "not sent. Its schedule is kept "
+                                        "— edit or clear it in Campaigns.")
+                        elif not self._start_send(
+                                auto=True, scheduled_campaign=camp):
+                            # Blocked: schedule kept (H3), retry later.
+                            self._schedule_retry_after[key] = \
+                                time.time() + 300
+                        if len(due_camps) > 1:
+                            others = ", ".join(
+                                f"'{c['name']}' ({w})"
+                                for c, w, _d, _k in due_camps[1:])
                             self._set_schedule_notice(
-                                f"Scheduled campaign '{camp['name']}' "
-                                f"({when}) was not sent. Its schedule "
-                                "is kept — edit or clear it in "
-                                "Campaigns.")
-                            continue
-                    if not self._start_send(auto=True,
-                                            scheduled_campaign=camp):
-                        # Blocked: schedule kept (H3), retry later.
-                        self._schedule_retry_after[key] = \
-                            time.time() + 300
-                    break
+                                f"Also due (not started yet): {others}.")
                 pending = getattr(self, "_auto_resume_campaign", "")
                 if pending and not self.send_state.get("running") \
                         and not self._aux_running():
@@ -3639,29 +3934,30 @@ class App(tk.Tk if tk is not None else object):
             elif not self.onboard_frame.winfo_ismapped():
                 self.onboard_frame.pack(fill="x", pady=(0, 6),
                                         before=self.dash_total_label.master)
-        # Dedupe identical host+username counters in totals (T7).
-        seen, total_cap, total_left = set(), 0, 0
-        for s in d["servers"]:
-            key = self.store._counter_key(s)
-            if key in seen:
-                continue
-            seen.add(key)
-            total_cap += int(s.get("daily_limit") or 0)
-            total_left += int(self.store.remaining(s) or 0)
+        # One effective-capacity helper (v1.7 M9): warm-up-aware
+        # caps, deduplicated, disabled/uncapped labelled, never
+        # folded in silently.
+        total_cap, total_left, _excluded = effective_capacity_summary(
+            d["servers"], self.store)
         if hasattr(self, "dash_total_progress"):
             used = max(0, total_cap - total_left)
             pct = (100.0 * used / total_cap) if total_cap else 0
             self.dash_total_progress.config(
                 value=pct, style=self._bar_style(pct))
+            _excl = ("  |  Excluded: " + ", ".join(_excluded)
+                     if _excluded else "")
             self.dash_total_label.config(
                 text=(f"Sent today: {used} of {total_cap} daily capacity "
                       f"({pct:.0f}% used)  |  Remaining today: {total_left}"
+                      f"{_excl}"
                       if d["servers"] else
                       "No SMTP servers yet — add one in the SMTP Servers tab."))
             for w in self.dash_server_bars.winfo_children():
                 w.destroy()
             for srv in d["servers"]:
-                cap = srv.get("daily_limit")
+                # Warm-up-effective cap (M9): the bar agrees with
+                # the SMTP tab instead of using the raw provider cap.
+                cap = effective_daily_limit(srv)
                 row = ttk.Frame(self.dash_server_bars)
                 row.pack(fill="x", pady=1)
                 row.columnconfigure(0, minsize=280)
@@ -3670,7 +3966,11 @@ class App(tk.Tk if tk is not None else object):
                 ttk.Label(row, text=f"{srv.get('name','')} "
                           f"({srv.get('provider','')})").grid(
                               row=0, column=0, sticky="w")
-                if cap:
+                if not srv.get("active", True):
+                    ttk.Label(row, text="disabled",
+                              style="Muted.TLabel").grid(
+                                  row=0, column=1, sticky="w", padx=6)
+                elif cap:
                     su = self.store.sent_today(srv)
                     spct = 100.0 * su / int(cap)
                     ttk.Progressbar(row, mode="determinate", maximum=100,
@@ -3901,9 +4201,14 @@ class App(tk.Tk if tk is not None else object):
                         "Your SMTP server is working.\n",
                    format="Plain text")
         contact = dict(email=to.strip(), name=to.split("@")[0])
+        settings = self.store.data.get("settings", {})
+        footer = str(settings.get("footer_text", "") or "").strip()
+        postal = str(settings.get("postal_address", "") or "").strip()
+        if postal:
+            footer = (footer + "\n" + postal) if footer else postal
         def work():
             try:
-                send_one(s, contact, tpl)
+                send_one(s, contact, tpl, footer=footer)
                 self.store.data.setdefault("onboarding", {})["test_sent"] = True
                 record_server_health(s, True, "")
                 self._log(s, contact["email"], tpl["subject"], "sent", "",
@@ -5070,14 +5375,7 @@ class App(tk.Tk if tk is not None else object):
     def _show_dns_checklist(self):
         """Guided SPF/DKIM/DMARC checklist (v1.6 C). Generates
         records to verify; performs NO DNS lookup."""
-        servers = [x for x in self.store.data["servers"]
-                   if x.get("active", True)]
-        server = servers[0] if servers else {}
-        from_addr = str(server.get("from_email") or
-                        server.get("username") or "")
-        domain = from_addr.rsplit("@", 1)[-1] if "@" in from_addr else ""
-        text = dns_checklist(domain, server.get("provider", ""),
-                             server.get("host", ""))
+        text = dns_checklist_for_servers(self.store.data["servers"])
         dlg = tk.Toplevel(self); dlg.title("DNS checklist")
         dlg.configure(background=self._palette["bg"])
         body = tk.Text(dlg, width=78, height=24, wrap="word")
@@ -5147,10 +5445,21 @@ class App(tk.Tk if tk is not None else object):
                 contact = dict(email=seed, name="Seed",
                                company="Sample Co", city="Sample City",
                                country="")
+                # Exact campaign message (v1.7 M6): CC/BCC, footer,
+                # attachments AND the A/B subject variant this seed
+                # address itself would get — not a cut-down sample.
+                seed_tpl = tpl
+                if options.get("ab_enabled") and options.get("subject_b"):
+                    if ab_variant(seed, options.get("campaign_id") or
+                                  options.get("campaign_name", "")) == "B":
+                        seed_tpl = dict(tpl)
+                        seed_tpl["subject"] = options["subject_b"]
                 try:
-                    send_one(server, contact, tpl,
+                    send_one(server, contact, seed_tpl,
                              reply_to=reply_to,
                              footer=options.get("footer", ""),
+                             cc=options.get("cc") or [],
+                             bcc=options.get("bcc") or [],
                              attachments=options.get("attachments") or [])
                     sent += 1
                     record_server_health(server, True, "")
@@ -5323,6 +5632,7 @@ class App(tk.Tk if tk is not None else object):
         self.store.data["campaigns"].append(camp)
         self._loaded_campaign_id = camp["id"]
         self.store.save(); self.refresh_all()
+        self._snapshot_form()
         messagebox.showinfo(APP_NAME, f"Campaign '{name}' saved.")
 
     def _load_campaign(self):
@@ -5349,6 +5659,56 @@ class App(tk.Tk if tk is not None else object):
             self.camp_footer.insert(0, c.get("footer", ""))
             self.camp_auto_suppress_var.set(bool(c.get("auto_suppress")))
             self._load_extra_campaign(c)
+            self._snapshot_form()
+
+    def _form_state(self):
+        """Snapshot of the campaign form (v1.7 M4): used to tell
+        unsaved edits apart from a freshly loaded campaign."""
+        try:
+            def _get(widget, default=""):
+                return widget.get().strip() if widget is not None else default
+            return (
+                _get(getattr(self, "camp_name", None)),
+                _get(getattr(self, "camp_list", None)),
+                _get(getattr(self, "camp_tpl", None)),
+                _get(getattr(self, "camp_delay", None)),
+                _get(getattr(self, "camp_reply", None)),
+                _get(getattr(self, "camp_batch_size", None)),
+                _get(getattr(self, "camp_batch_pause", None)),
+                _get(getattr(self, "camp_domain_delay", None)),
+                _get(getattr(self, "camp_footer", None)),
+                _get(getattr(self, "camp_subject_b", None)),
+                bool(getattr(self, "camp_ab_var", None) and
+                     self.camp_ab_var.get()),
+                _get(getattr(self, "camp_attachments", None)),
+                _get(getattr(self, "camp_schedule", None)),
+                _get(getattr(self, "camp_window_start", None)),
+                _get(getattr(self, "camp_window_end", None)),
+                _get(getattr(self, "camp_cc", None)),
+                _get(getattr(self, "camp_bcc", None)),
+                bool(getattr(self, "camp_auto_resume_var", None) and
+                     self.camp_auto_resume_var.get()),
+                bool(getattr(self, "camp_dry_run_var", None) and
+                     self.camp_dry_run_var.get()),
+                bool(getattr(self, "camp_auto_suppress_var", None) and
+                     self.camp_auto_suppress_var.get()),
+            )
+        except Exception:
+            return None
+
+    def _snapshot_form(self):
+        state = self._form_state()
+        if state is not None:
+            self._form_snapshot = state
+
+    def _form_dirty(self):
+        """True when the form differs from the last loaded/saved
+        campaign (v1.7 M4): the scheduler must not clobber it."""
+        snapshot = getattr(self, "_form_snapshot", None)
+        if snapshot is None:
+            return False
+        state = self._form_state()
+        return state is not None and state != snapshot
 
     def _saved_campaign(self):
         return next((c for c in self.store.data["campaigns"]
@@ -5439,7 +5799,8 @@ class App(tk.Tk if tk is not None else object):
             email=email, subject=subject, status=status, error=error,
             campaign=campaign, campaign_id=campaign_id,
             template=template, template_id=template_id,
-            variant=variant))
+            variant=variant,
+            recipient_count=max(1, int(recipient_count or 1))))
         self._pending_saves = getattr(self, "_pending_saves", 0) + 1
         self._flush_save()
 
@@ -5613,13 +5974,18 @@ class App(tk.Tk if tk is not None else object):
         options["campaign_id"] = campaign_id
         if options.get("dry_run"):
             sendable, n_black, n_invalid = self._sendable_contacts(lst)
-            servers_deduped = dedupe_servers(
-                servers, self.store._counter_key)
-            caps = [self.store.remaining(x) for x in servers_deduped]
-            remaining = (None if any(c is None for c in caps)
-                         else sum(caps))
+            # True simulation (v1.7 M8): resume state, whole-message
+            # cap fit, send window, attachment existence, ETA —
+            # the worker's selection logic, read-only.
+            sim = simulate_campaign(
+                self.store, sendable, dict(options, delay=delay),
+                servers,
+                already_sent=(prog.get("sent_emails", [])
+                              if prog else []),
+                window_start=options.get("window_start", ""),
+                window_end=options.get("window_end", ""))
             summary = dry_run_summary(sendable, n_black, n_invalid,
-                                      options, remaining)
+                                      options, simulation=sim)
             if auto:
                 # A scheduled dry-run is parked explicitly (v1.7
                 # M4): it is consumed, not retried forever.
@@ -6422,17 +6788,23 @@ class App(tk.Tk if tk is not None else object):
         def refill():
             names = {c.get("id", ""): c.get("name", "")
                      for c in self.store.data.get("campaigns", [])}
-            stats = log_analytics(
-                self.store.data["log"],
-                date_from=from_var.get().strip(),
-                date_to=to_var.get().strip(),
-                include_seed_test=bool(seed_var.get()),
-                campaign_names=names)
+            try:
+                stats = log_analytics(
+                    self.store.data["log"],
+                    date_from=from_var.get().strip(),
+                    date_to=to_var.get().strip(),
+                    include_seed_test=bool(seed_var.get()),
+                    campaign_names=names)
+            except ValueError as e:
+                messagebox.showerror(APP_NAME, str(e))
+                return
             tree.delete(*tree.get_children())
             total = stats["total"]
             total_label.config(text=(
-                f"Total: {total['sent']} sent, {total['failed']} "
-                f"failed, {total['skipped']} skipped"))
+                f"Total (recipients, CC/BCC included): "
+                f"{total['sent']} sent, {total['failed']} "
+                f"failed, {total['skipped']} skipped, "
+                f"{total['other']} other/paused"))
             rows = []
             for title, group in (
                     ("Campaign", "by_campaign"),
