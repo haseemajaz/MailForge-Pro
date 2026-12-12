@@ -1574,5 +1574,104 @@ class TestBundleC17(TempStoreCase):
             mf.log_analytics(log, date_to="2026-13-01")
 
 
+class TestBundleD17(TempStoreCase):
+    """v1.7 D: deterministic packaging (M10), rename remapping."""
+
+    def test_package_release_deterministic_and_checked(self):
+        import importlib.util as _ilu
+        import subprocess
+        root = os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__)))
+        script = os.path.join(root, "tools", "package_release.py")
+        spec = _ilu.spec_from_file_location("pkg", script)
+        pkg = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(pkg)
+        out1 = os.path.join(self.tmp.name, "one")
+        out2 = os.path.join(self.tmp.name, "two")
+        zip1, sha1 = pkg.build_zip(out_dir=out1)
+        zip2, sha2 = pkg.build_zip(out_dir=out2)
+        self.assertEqual(sha1, sha2, "packaging is not reproducible")
+        self.assertEqual(os.path.basename(zip1),
+                         f"MailForge-Pro-v{mf.APP_VERSION}.zip")
+        self.assertEqual(pkg.check_zip(zip1), sha1)
+        import zipfile as _zf
+        with _zf.ZipFile(zip1) as zf:
+            names = zf.namelist()
+        folder = f"MailForge-Pro-v{'.'.join(mf.APP_VERSION.split('.')[:2])}"
+        self.assertTrue(all(n.startswith(folder + "/") for n in names))
+        self.assertIn(f"{folder}/mailforge-pro.py", names)
+        self.assertIn(f"{folder}/WINDOWS-ACCEPTANCE.md", names)
+        self.assertNotIn(f"{folder}/mailforge_data.json", names)
+        # A tampered zip fails --check.
+        bad = os.path.join(self.tmp.name, "bad.zip")
+        with _zf.ZipFile(bad, "w") as zf:
+            zf.writestr(f"{folder}/mailforge-pro.py", "tampered")
+        with self.assertRaises(SystemExit):
+            pkg.check_zip(bad)
+        # CLI end-to-end (also exercises SHA256SUMS.txt).
+        res = subprocess.run(
+            ["python3", script, "--out-dir", out1],
+            capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn(sha1, res.stdout)
+        with open(os.path.join(out1, "SHA256SUMS.txt")) as f:
+            self.assertIn(sha1, f.read())
+
+    def _rename_worker_app(self):
+        app = make_worker_app()
+        app.send_state["running"] = False  # guard must allow the rename
+        app.store.data["lists"] = [dict(
+            id="l1", name="Old List", contacts=[])]
+        app.store.data["templates"] = [dict(
+            id="t1", name="Old Template", subject="Hi", body="x",
+            format="Plain text")]
+        app.store.data["campaigns"] = [dict(
+            id="c1", name="Camp", list_id="l1", list="Old List",
+            template_id="t1", template="Old Template")]
+        app.store.data["campaign_progress"] = {
+            "id:c1": dict(name="Camp", list="Old List",
+                          template="Old Template", sent_emails=[],
+                          failed_emails=[])}
+        return app
+
+    def test_rename_list_remaps_campaign_and_progress(self):
+        app = self._rename_worker_app()
+        class Var:
+            def __init__(self, v): self._v = v
+            def get(self): return self._v
+            def set(self, v): self._v = v
+        app.list_var = Var("Old List")
+        app._current_list = lambda: app.store.data["lists"][0]
+        orig_ask = mf.simpledialog.askstring
+        mf.simpledialog.askstring = lambda *a, **k: "New List"
+        try:
+            app._rename_list()
+        finally:
+            mf.simpledialog.askstring = orig_ask
+        self.assertEqual(app.store.data["lists"][0]["name"], "New List")
+        self.assertEqual(
+            app.store.data["campaigns"][0]["list"], "New List")
+        self.assertEqual(
+            app.store.data["campaign_progress"]["id:c1"]["list"],
+            "New List")
+
+    def test_rename_template_remaps_campaign_and_progress(self):
+        app = self._rename_worker_app()
+        app._selected_template = lambda: app.store.data["templates"][0]
+        orig_ask = mf.simpledialog.askstring
+        mf.simpledialog.askstring = lambda *a, **k: "New Template"
+        try:
+            app._rename_template()
+        finally:
+            mf.simpledialog.askstring = orig_ask
+        self.assertEqual(
+            app.store.data["templates"][0]["name"], "New Template")
+        self.assertEqual(
+            app.store.data["campaigns"][0]["template"], "New Template")
+        self.assertEqual(
+            app.store.data["campaign_progress"]["id:c1"]["template"],
+            "New Template")
+
+
 if __name__ == "__main__":
     unittest.main()

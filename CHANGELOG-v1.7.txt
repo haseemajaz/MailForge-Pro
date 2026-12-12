@@ -1,0 +1,123 @@
+MailForge Pro - Changelog
+Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
+==========================================================
+
+v1.7.0 (2026-12-12) - send-path correctness, portability/data
+safety, fidelity & guidance, single-path release packaging
+----------------------------------------------------------------
+Implemented from the v1.7 improvement audit (A -> B -> C -> D).
+100 unit tests + ruff (bug-catching subsets) + GUI smoke with
+tab/dialog assertions (Ubuntu xvfb and Windows) in CI on
+Ubuntu/Windows/macOS x Python 3.9/3.12/3.13/3.14. Data schema
+stays v3; v1.6 data loads unchanged (progress re-keying is a
+load-time migration with test). The feature surface is now
+declared CONVERGED: future cycles only on user demand,
+provider-limit changes, or Windows-acceptance findings.
+
+A. SEND-PATH CORRECTNESS
+- H1: a partial recipient refusal is now handled per recipient.
+  A bounced To with accepted CC logs FAILED (with the refusal
+  code) and auto-suppresses hard bounces; a CC/BCC-only refusal
+  logs SENT, counts only accepted recipients toward the cap, and
+  notes the refusal in the log. No more false "sent".
+- H2: a server is chosen only when its remaining cap covers the
+  WHOLE message (To + CC + BCC), so CC/BCC can no longer breach
+  the daily cap; the campaign pauses instead.
+- H3: resume progress is keyed by the STABLE campaign id, not
+  its name. Renaming a half-sent campaign (or saving under an
+  edited name) no longer orphans progress and re-mails everyone
+  already sent; existing name-keyed progress is migrated on load.
+- M1: connect-phase failures (timeout, greeting 421/454, SSL)
+  are classified as pre-send errors and auto-pause the campaign
+  instead of failing contacts; local message-build errors abort
+  the campaign with an explicit paused-local-error state.
+- M2: attachments are prepared inside the validation phase, so a
+  missing/oversize file blocks the send BEFORE any resume state
+  is touched.
+
+B. PORTABILITY & DATA SAFETY
+- M3: attachment paths are stored RELATIVE to the app folder, so
+  a workspace exported on one PC imports on another. Workspace
+  import validates the manifest (app + schema version), extracts
+  attachments to a staging dir first, then swaps them in
+  atomically; invalid data no longer touches live attachments.
+- M5: suppression keys/entries are normalised on load (mixed
+  case, bare domains), junk blacklist entries are dropped, and
+  saving/importing a public-suffix entry such as @co.uk warns
+  that it would suppress a whole suffix.
+- M12: list export keeps custom CSV columns; edit-contact can
+  now edit the email address and custom fields, and validates
+  the consent date; spaced duplicate headers collapse on import.
+- Settings has a backup restore-points list: pick a rotating
+  backup in backups/ and restore it (current data is safety-
+  copied first).
+- Extra validate_data checks: template format, schedule/window
+  formats, CC/BCC syntax, suppression key shape.
+- Attachment cache is bounded to 20 entries AND 64 MB total;
+  non-ASCII attachment filenames are kept, not mangled.
+
+C. FIDELITY & GUIDANCE
+- M8: dry-run is now a TRUE simulation of the worker's selection
+  logic, read-only: resume state (already-sent contacts are
+  excluded), whole-message cap fit (would-send / would-pause),
+  send window, attachment existence, A/B split and ETA.
+- M6: a seed test sends the EXACT campaign message — CC/BCC,
+  footer, attachments and the A/B subject variant that seed
+  address itself would get. The test email carries the default
+  footer. List filter, workspace export and orphan deletion are
+  now guarded while sending.
+- M7: DNS guidance is provider-accurate — SES has no SPF include
+  (Easy DKIM + custom MAIL FROM subdomain), SendGrid/Mailgun are
+  CNAME-based (no SPF include); the checklist is generated per
+  enabled server's own From domain, not just the first server;
+  DMARC rua warns the mailbox must exist first; the preflight
+  alignment check is label-boundary, so notexample.com no longer
+  "aligns" with example.com.
+- M4: the scheduler never clobbers unsaved campaign-form edits
+  (it surfaces the due campaigns and retries later instead);
+  all due campaigns are considered, not just the first; declining
+  a missed schedule offers to clear it; scheduled dry-runs are
+  consumed, not retried forever.
+- M9: one effective-capacity helper everywhere — warm-up-aware
+  caps, deduplicated counters; the dashboard totals and per-
+  server bars now agree with the SMTP tab, and disabled/uncapped
+  servers are labelled as exclusions.
+- M11: analytics counts RECIPIENTS (CC/BCC included — log rows
+  now store recipient_count), invalid date filters are rejected
+  instead of silently string-compared, and the total line shows
+  other/paused statuses.
+
+D. RELEASE UNIFICATION, VISUAL & ACCEPTANCE
+- M10: ONE deterministic packaging script, tools/package_release.py,
+  used by the tag workflow AND by hand — fixed file order,
+  fixed timestamps, folder MailForge-Pro-v<major.minor>/, so the
+  shipped zip and the workflow zip can never diverge again (the
+  root cause of the v1.6 SHA256SUMS mismatch). Re-running the
+  workflow updates the existing draft release in place instead
+  of failing; the workflow now runs the full gate (tests + ruff)
+  and verifies the zip is reproducible.
+- CI: actions SHA-pinned (checkout v7, setup-python v7); new
+  macOS 3.12 leg (README documents macOS/Linux runs) and
+  Windows 3.14 leg; packaging reproducibility checked on the
+  Ubuntu 3.12 leg; GUI smoke now asserts 9 tabs with content,
+  dashboard empty state, theme toggle, stable sort, dialog
+  content, and populated trees.
+- Visual: theme is applied per-widget instead of re-running the
+  whole theme per widget; dead dialog trees/text widgets are
+  pruned; table sort has a stable secondary key (original row
+  order); the scroll-wheel binding can no longer strand active
+  over a combobox popdown.
+- Small features: rename list / rename template (campaign and
+  resume references remapped), global search across lists /
+  templates / campaigns (Dashboard > Search), analytics CSV
+  export from the Analytics dialog.
+- WINDOWS-ACCEPTANCE.md: a one-page checklist for the real-
+  Windows live SMTP + DPAPI round-trip, still the highest-value
+  unverified item. Live SMTP send and DPAPI round-trip remain
+  unverified on a real Windows PC — run the checklist and record
+  the result.
+
+Deferred, with reasons (unchanged from the audit): IMAP bounce
+processing, multi-language UI, DNS auto-verification (guidance
+fixed instead), tracking (never), OS service/cloud sync, multi-
+campaign queue, HTML WYSIWYG editor, update checker, CLI mode.

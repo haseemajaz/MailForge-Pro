@@ -1,7 +1,12 @@
 name: Release (draft)
 
-# Tag-triggered: builds the release zip + SHA-256 and creates a
-# DRAFT GitHub release. Publishing stays a human click.
+# Tag-triggered: runs the FULL gate (unit tests + ruff), then
+# builds the release zip with the ONE packaging script
+# (tools/package_release.py) — the same script a human runs —
+# and creates or UPDATES the draft GitHub release in place.
+# Publishing stays a human click. (v1.7 M10: the old workflow
+# built its own zip with a different folder/file list, which
+# orphaned SHA256SUMS.txt in v1.6.)
 on:
   push:
     tags: ["v*"]
@@ -15,12 +20,13 @@ concurrency:
 
 jobs:
   draft-release:
-    name: "Build zip + draft release"
+    name: "Full gate + zip + draft release"
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      # SHA-pinned actions (v1.7 D): checkout v7, setup-python v7.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: "3.12"
       - name: "Verify tag matches APP_VERSION"
@@ -32,38 +38,35 @@ jobs:
           test "$tag" = "$ver" || { echo "tag does not match APP_VERSION"; exit 1; }
       - name: "Run unit tests"
         run: python -m unittest discover -s tests
-      - name: "Build release zip + SHA-256"
+      - name: "Ruff (bug-catching subsets)"
+        run: |
+          python -m pip install "ruff==0.17.7"
+          python -m ruff check mailforge-pro.py tests/ tools/
+      - name: "Build release zip + SHA-256 (single packaging script)"
         shell: bash
         run: |
-          python - <<'PY'
-          import os, zipfile
-          tag = os.environ["GITHUB_REF_NAME"]
-          files = [
-              "mailforge-pro.py", "README.md", "LICENSE", "NOTICE",
-              "RUN.bat", "START-HERE.txt", "README-FIRST-RUN.txt",
-              "SEND-LIMITS.txt", "SETTINGS.txt", "sample-contacts.csv",
-              "sample-template.txt", "mailforge_data.example.json",
-              "screenshot.png", "SECURITY.md", "CONTRIBUTING.md",
-          ]
-          files += sorted(f for f in os.listdir(".")
-                          if f.startswith("CHANGELOG-") and f.endswith(".txt"))
-          out = f"MailForge-Pro-{tag}.zip"
-          with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
-              for name in files:
-                  zf.write(name, f"MailForge-Pro-{tag}/{name}")
-          print(out)
-          PY
-          sha256sum MailForge-Pro-*.zip > SHA256SUMS.txt
+          python tools/package_release.py
           cat SHA256SUMS.txt
-      - name: "Create DRAFT release"
+          # Rebuild and confirm the hash is reproducible.
+          cp MailForge-Pro-*.zip /tmp/first.zip
+          python tools/package_release.py
+          test "$(sha256sum MailForge-Pro-*.zip | cut -d' ' -f1)" = "$(sha256sum /tmp/first.zip | cut -d' ' -f1)" || { echo "zip is not reproducible"; exit 1; }
+          python tools/package_release.py --check MailForge-Pro-*.zip
+      - name: "Create or update DRAFT release"
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           ver=$(grep -o 'APP_VERSION = "[^"]*"' mailforge-pro.py | head -1 | cut -d'"' -f2)
           mm=$(echo "$ver" | cut -d. -f1,2)
-          gh release create "$GITHUB_REF_NAME" \
-            --draft \
-            --title "MailForge Pro $GITHUB_REF_NAME" \
-            --notes-file "CHANGELOG-v${mm}.txt" \
-            MailForge-Pro-*.zip SHA256SUMS.txt
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "Draft/existing release found — updating in place."
+            gh release upload "$GITHUB_REF_NAME" MailForge-Pro-*.zip SHA256SUMS.txt --clobber
+            gh release edit "$GITHUB_REF_NAME" --draft --title "MailForge Pro $GITHUB_REF_NAME" --notes-file "CHANGELOG-v${mm}.txt"
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              --draft \
+              --title "MailForge Pro $GITHUB_REF_NAME" \
+              --notes-file "CHANGELOG-v${mm}.txt" \
+              MailForge-Pro-*.zip SHA256SUMS.txt
+          fi

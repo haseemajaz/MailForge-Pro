@@ -1,5 +1,7 @@
 """GUI smoke test: build the real window headlessly (xvfb in CI),
-cycle every tab, toggle theme, destroy. No sending, temp data."""
+cycle every tab, toggle theme, open key dialogs, assert tab and
+dialog content — not just that the window builds (v1.7 D).
+No sending, temp data."""
 import importlib.util
 import os
 import tempfile
@@ -16,9 +18,63 @@ mf.DATA_FILE = os.path.join(tmp, "mailforge_data.json")
 mf.LEGACY_DATA_FILE = os.path.join(tmp, "atlas_data.json")
 app = mf.App()
 app.update_idletasks(); app.update()
-for tab in app.nb.tabs():
+
+# 9 tabs, each with content.
+tabs = app.nb.tabs()
+assert len(tabs) == 9, f"expected 9 tabs, got {len(tabs)}"
+for tab in tabs:
     app.nb.select(tab); app.update()
+    frame = app.nametowidget(tab)
+    assert frame.winfo_children(), f"tab {tab} is empty"
+
+# Dashboard content exists and reports the empty state honestly.
+assert hasattr(app, "dash_total_label")
+assert hasattr(app, "dash_server_bars")
+assert "No SMTP servers yet" in app.dash_total_label.cget("text")
+
+# Theme toggle both ways keeps the window usable.
 app._toggle_theme(); app.update()
+assert app._theme == "Dark"
 app._toggle_theme(); app.update()
+assert app._theme == "Light"
+
+# Sort is stable: equal keys keep their original row order.
+frame, tree = app._make_tree(app.tab_dash, [
+    ("name", "Name", 100, "w", True), ("n", "N", 50, "e", False)])
+for name, n in (("b", "1"), ("a", "2"), ("a", "3"), ("c", "4")):
+    tree.insert("", "end", values=(name, n))
+app._sort_tree(tree, "name")
+assert [tree.set(i, "n") for i in tree.get_children("")] == \
+    ["2", "3", "1", "4"], "sort is not stable on equal keys"
+frame.destroy()
+
+# Dialogs open with content and close cleanly.
+for opener in (app._show_analytics, app._global_search,
+               app._show_dns_checklist, app._show_preflight):
+    before = set(app.winfo_children())
+    opener(); app.update()
+    new = [w for w in app.winfo_children() if w not in before]
+    assert new, f"{opener.__name__} opened no dialog"
+    dlg = new[0]
+    assert dlg.winfo_children(), f"{opener.__name__} dialog is empty"
+    dlg.destroy(); app.update()
+
+# Seed data so the trees populate.
+app.store.data["servers"] = [dict(
+    id="s1", name="Test", host="smtp.example.com", port=587,
+    username="a@example.com", from_email="a@example.com",
+    provider="Gmail (free)", daily_limit=100, active=True)]
+app.store.data["lists"] = [dict(
+    id="l1", name="Friends",
+    contacts=[dict(email="a@example.com", name="A")])]
+app.store.data["templates"] = [dict(
+    id="t1", name="Hello", subject="Hi {name}", body="Hello {name}",
+    format="Plain text")]
+app.refresh_all(); app.update()
+assert app.srv_tree.get_children(), "server tree empty after adding one"
+assert app.contact_tree.get_children(), "contact tree empty after adding one"
+assert app.tpl_tree.get_children(), "template tree empty after adding one"
+
 app.destroy()
-print("GUI smoke OK:", len(app.nb.tabs()) if False else "tabs cycled")
+print("GUI smoke OK: 9 tabs cycled, theme toggled, dialogs opened, "
+      "sort stable, trees populated")

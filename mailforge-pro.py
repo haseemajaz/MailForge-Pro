@@ -96,7 +96,7 @@ except Exception:  # headless test/CI environments without Tk
 APP_NAME = "MailForge Pro"
 APP_COPYRIGHT = "Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0."
 APP_OWNER = "Tetra Technology"
-APP_VERSION = "1.6.0"  # v1.6: send-path integrity, identity/analytics/data safety, deliverability, visual/CI polish
+APP_VERSION = "1.7.0"  # v1.7: send-path correctness, portability, fidelity, single-path release packaging
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.path.join(BASE_DIR, "mailforge_data.json")
 LEGACY_DATA_FILE = os.path.join(BASE_DIR, "atlas_data.json")  # pre-rename name, migrated on load (T1)
@@ -1570,7 +1570,8 @@ def log_analytics(log, date_from="", date_to="",
                 date.fromisoformat(str(_value))
             except ValueError:
                 raise ValueError(
-                    f"{_label} {_value!r} is not a valid YYYY-MM-DD date")
+                    f"{_label} {_value!r} is not a valid YYYY-MM-DD date"
+                ) from None
     campaign_names = campaign_names or {}
     for row in log or []:
         day = str(row.get("time", ""))[:10]
@@ -1822,7 +1823,8 @@ def import_workspace(zip_path, dest_base=None):
                 manifest = json.loads(zf.read(
                     "workspace-manifest.json").decode("utf-8"))
             except Exception:
-                raise ValueError("Workspace manifest is not valid JSON.")
+                raise ValueError(
+                    "Workspace manifest is not valid JSON.") from None
             if not isinstance(manifest, dict) \
                     or manifest.get("app") != APP_NAME:
                 raise ValueError(
@@ -2583,8 +2585,8 @@ def dns_checklist(domain, provider_name="", server_host=""):
         "3. DMARC — policy + reporting, aligned with SPF/DKIM.",
         f"   Host: _dmarc.{domain}   Type: TXT",
         f"   Value: v=DMARC1; p=none; rua=mailto:dmarc@{domain}",
-        "   (Create dmarc@%s first, or use a mailbox you already "
-        "monitor — the reports go there.)" % domain,
+        f"   (Create dmarc@{domain} first, or use a mailbox you "
+        "already monitor — the reports go there.)",
         "   Start p=none, read reports, then tighten to",
         "   p=quarantine and finally p=reject.",
         "",
@@ -3439,25 +3441,18 @@ class App(tk.Tk if tk is not None else object):
                     canvas.configure(background=c["bg"])
                 except Exception:
                     pass
-            for w in getattr(self, "_text_widgets", []):
-                try:
-                    w.configure(background=c["field"], foreground=c["fg"],
-                                insertbackground=c["fg"],
-                                selectbackground=c["selected"],
-                                selectforeground=c["selected_fg"],
-                                highlightbackground=c["border"],
-                                highlightcolor=c["accent"])
-                except Exception:
-                    pass
-            for tree in getattr(self, "_trees", []):
-                try:
-                    tree.tag_configure("odd", background=c["zebra"])
-                    tree.tag_configure("even", background=c["field"])
-                    tree.tag_configure("sent", foreground=c["ok"])
-                    tree.tag_configure("failed", foreground=c["danger"])
-                    tree.tag_configure("skipped", foreground=c["amber"])
-                except Exception:
-                    pass
+            # Drop widgets from destroyed dialogs (v1.7 D): the
+            # lists used to grow forever as dialogs opened/closed.
+            self._text_widgets = [
+                w for w in getattr(self, "_text_widgets", [])
+                if w.winfo_exists()]
+            self._trees = [
+                t for t in getattr(self, "_trees", [])
+                if t.winfo_exists()]
+            for w in self._text_widgets:
+                self._apply_theme_to_text(w)
+            for tree in self._trees:
+                self._apply_theme_to_tree(tree)
         except Exception:
             pass
 
@@ -3476,9 +3471,40 @@ class App(tk.Tk if tk is not None else object):
         except Exception:
             pass
 
+    def _apply_theme_to_text(self, widget):
+        """Lightweight per-widget theme (v1.7 D): _register_text
+        used to re-run the whole _apply_theme() for every text
+        widget. Only this widget's colours are set here."""
+        c = getattr(self, "_palette", None)
+        if c is None:
+            return
+        try:
+            widget.configure(background=c["field"], foreground=c["fg"],
+                             insertbackground=c["fg"],
+                             selectbackground=c["selected"],
+                             selectforeground=c["selected_fg"],
+                             highlightbackground=c["border"],
+                             highlightcolor=c["accent"])
+        except Exception:
+            pass
+
+    def _apply_theme_to_tree(self, tree):
+        """Lightweight per-tree theme (v1.7 D): tag colours only."""
+        c = getattr(self, "_palette", None)
+        if c is None:
+            return
+        try:
+            tree.tag_configure("odd", background=c["zebra"])
+            tree.tag_configure("even", background=c["field"])
+            tree.tag_configure("sent", foreground=c["ok"])
+            tree.tag_configure("failed", foreground=c["danger"])
+            tree.tag_configure("skipped", foreground=c["amber"])
+        except Exception:
+            pass
+
     def _register_text(self, widget):
         self._text_widgets.append(widget)
-        self._apply_theme()
+        self._apply_theme_to_text(widget)
         return widget
 
     def _make_tree(self, parent, columns):
@@ -3502,8 +3528,10 @@ class App(tk.Tk if tk is not None else object):
         xbar.grid(row=1, column=0, sticky="ew")
         frame.rowconfigure(0, weight=1)
         frame.columnconfigure(0, weight=1)
+        self._trees = [t for t in getattr(self, "_trees", [])
+                       if t.winfo_exists()]
         self._trees.append(tree)
-        self._apply_theme()
+        self._apply_theme_to_tree(tree)
         return frame, tree
 
     def _scrollable(self, parent):
@@ -3547,13 +3575,17 @@ class App(tk.Tk if tk is not None else object):
         canvas.bind("<Enter>", _enter, add="+")
         canvas.bind("<Leave>", _leave, add="+")
         inner.bind("<Enter>", _enter, add="+")
+        # v1.7 D: the inner frame had Enter but no Leave, so the
+        # global wheel binding could strand active over a combobox
+        # popdown opened from inside it.
+        inner.bind("<Leave>", _leave, add="+")
         return inner
 
     def _sort_tree(self, tree, key):
         """Sort with a visible indicator; numbers sort numerically,
         blanks/'-' always last in either direction (v1.6 M13)."""
-        rows = [(tree.set(iid, key), iid)
-                for iid in tree.get_children("")]
+        rows = [(tree.set(iid, key), iid, index)
+                for index, iid in enumerate(tree.get_children(""))]
         def numeric(value):
             text = str(value).strip().replace(",", "").rstrip("%")
             if text in ("", "-", "—"):
@@ -3567,7 +3599,12 @@ class App(tk.Tk if tk is not None else object):
         missing = [r for r in rows if str(r[0]).strip()
                    in ("", "-", "—")]
         reverse = getattr(tree, "_sort_reverse", {}).get(key, False)
-        if present and all(numeric(v) is not None for v, _i in present):
+        # Stable secondary key (v1.7 D): sort by original row
+        # order first; the primary sort is stable, so equal
+        # values keep their original order in either direction.
+        present.sort(key=lambda item: item[2])
+        missing.sort(key=lambda item: item[2])
+        if present and all(numeric(v) is not None for v, _i, _n in present):
             present.sort(key=lambda item: numeric(item[0]),
                          reverse=reverse)
         else:
@@ -3580,7 +3617,7 @@ class App(tk.Tk if tk is not None else object):
         for col, title in titles.items():
             tree.heading(col, text=title + (
                 (" ▼" if reverse else " ▲") if col == key else ""))
-        for index, (_value, iid) in enumerate(present + missing):
+        for index, (_value, iid, _n) in enumerate(present + missing):
             tree.move(iid, "", index)
 
     def _debounce(self, attr, fn, delay_ms=250):
@@ -3887,6 +3924,7 @@ class App(tk.Tk if tk is not None else object):
         # Action bar + footer packed BEFORE any expanding area (V3).
         bar = ttk.Frame(parent); bar.pack(fill="x", pady=6)
         ttk.Button(bar, text="Refresh", command=self._refresh_dashboard).pack(side="left")
+        ttk.Button(bar, text="Search…", command=self._global_search).pack(side="left", padx=6)
         ttk.Button(bar, text="Add SMTP server", style="Primary.TButton",
                    command=lambda: self.nb.select(self.tab_smtp)).pack(side="left", padx=6)
         ttk.Button(bar, text="Import contacts",
@@ -4001,6 +4039,66 @@ class App(tk.Tk if tk is not None else object):
         if self.__dict__.get("dash_notice") is not None:
             self.dash_notice.config(
                 text=getattr(self, "_schedule_notice", ""))
+
+    def _global_search(self):
+        """Search across lists, templates and campaigns by name
+        (v1.7 D); double-click (or Open) jumps to the item."""
+        dlg = tk.Toplevel(self); dlg.title("Search")
+        dlg.configure(background=self._palette["bg"])
+        ttk.Label(dlg, text="Search lists, templates and campaigns:",
+                  padding=6).pack(anchor="w")
+        search_var = tk.StringVar()
+        ttk.Entry(dlg, textvariable=search_var, width=50).pack(
+            fill="x", padx=8)
+        listbox = tk.Listbox(dlg, width=64, height=14)
+        listbox.pack(fill="both", expand=True, padx=8, pady=8)
+        shown = []
+        def refill(*_args):
+            q = search_var.get().strip().lower()
+            shown.clear(); listbox.delete(0, "end")
+            items = []
+            for lst in self.store.data["lists"]:
+                items.append(("List", lst["name"], "contacts", lst["name"]))
+            for tpl in self.store.data["templates"]:
+                items.append(("Template", tpl["name"], "templates",
+                              tpl["name"]))
+            for camp in self.store.data["campaigns"]:
+                items.append(("Campaign", camp["name"], "campaigns",
+                              camp["name"]))
+            for kind, name, tab, key in items:
+                label = f"{kind}: {name}"
+                if q and q not in label.lower():
+                    continue
+                shown.append((kind, tab, key))
+                listbox.insert("end", label)
+                if len(shown) >= 500:
+                    break
+        search_var.trace_add("write", refill); refill()
+        def open_item():
+            sel = listbox.curselection()
+            if not sel:
+                return
+            kind, tab, key = shown[sel[0]]
+            dlg.destroy()
+            if tab == "contacts":
+                self.list_var.set(key)
+                self.nb.select(self.tab_contacts)
+                self._show_contacts()
+            elif tab == "templates":
+                self.nb.select(self.tab_templates)
+                for iid in self.tpl_tree.get_children(""):
+                    if self.tpl_tree.set(iid, "name") == key:
+                        self.tpl_tree.selection_set(iid)
+                        self.tpl_tree.see(iid)
+                        break
+            else:
+                self.camp_saved.set(key)
+                self.nb.select(self.tab_send)
+                self._load_campaign()
+        ttk.Button(dlg, text="Open", style="Primary.TButton",
+                   command=open_item).pack(pady=6)
+        listbox.bind("<Double-Button-1>", lambda e: open_item())
+        self._setup_dialog(dlg)
 
     # ---------------- SMTP servers ---------------------------------
     def _smtp_tab(self):
@@ -4238,7 +4336,8 @@ class App(tk.Tk if tk is not None else object):
         self.list_box.pack(side="left", padx=6)
         self.list_box.bind("<<ComboboxSelected>>", lambda e: self._show_contacts())
         ttk.Button(top, text="New list", command=self._new_list).pack(side="left")
-        ttk.Button(top, text="Delete list", command=self._delete_list).pack(side="left", padx=6)
+        ttk.Button(top, text="Rename list…", command=self._rename_list).pack(side="left", padx=6)
+        ttk.Button(top, text="Delete list", command=self._delete_list).pack(side="left")
         search_row = ttk.Frame(self.tab_contacts); search_row.pack(fill="x", pady=(4, 0))
         ttk.Label(search_row, text="Search contacts:").pack(side="left")
         self.contact_search_var = tk.StringVar()
@@ -4330,6 +4429,34 @@ class App(tk.Tk if tk is not None else object):
                 dict(id=new_id("l"), name=name, contacts=[]))
             self.store.save(); self.list_var.set(name)
             self.refresh_all()
+
+    def _rename_list(self):
+        """Rename a list; campaigns and resume progress store the
+        list NAME as well as its id, so both are remapped (v1.7 D)
+        instead of silently pointing at the old name."""
+        if not self._guard_not_sending("rename a list"):
+            return
+        lst = self._current_list()
+        if not lst:
+            messagebox.showinfo(APP_NAME, "Create a list first.")
+            return
+        name = simpledialog.askstring(
+            APP_NAME, "New list name:", initialvalue=lst["name"])
+        if not name or not name.strip():
+            return
+        name = unique_name(name.strip(), [
+            x["name"] for x in self.store.data["lists"] if x is not lst])
+        old = lst["name"]
+        lst["name"] = name
+        for camp in self.store.data.get("campaigns", []):
+            if camp.get("list_id") == lst.get("id") or \
+                    camp.get("list") == old:
+                camp["list"] = name
+        for prog in self.store.data.get(
+                "campaign_progress", {}).values():
+            if prog.get("list") == old:
+                prog["list"] = name
+        self.store.save(); self.list_var.set(name); self.refresh_all()
 
     def _delete_list(self):
         if not self._guard_not_sending("delete a list"):
@@ -4608,7 +4735,8 @@ class App(tk.Tk if tk is not None else object):
         ttk.Button(bar, text="Preview for a contact…",
                    command=self._preview_any_contact).pack(side="left", padx=6)
         bar2 = ttk.Frame(self.tab_templates); bar2.pack(fill="x", pady=(6, 0))
-        for label, cmd in [("Duplicate", self._duplicate_template),
+        for label, cmd in [("Rename…", self._rename_template),
+                           ("Duplicate", self._duplicate_template),
                            ("Import…", self._import_template),
                            ("Export…", self._export_template)]:
             ttk.Button(bar2, text=label, command=cmd).pack(
@@ -4789,6 +4917,35 @@ class App(tk.Tk if tk is not None else object):
                 [x.get("name", "") for x in self.store.data["templates"]
                  if x["id"] != t["id"]])
             t.update(dlg.result); self.store.save(); self.refresh_all()
+
+    def _rename_template(self):
+        """Rename a template; campaigns and resume progress store
+        the template NAME as well as its id, so both are remapped
+        (v1.7 D)."""
+        if not self._guard_not_sending("rename a template"):
+            return
+        tpl = self._selected_template()
+        if not tpl:
+            messagebox.showinfo(APP_NAME, "Select a template first.")
+            return
+        name = simpledialog.askstring(
+            APP_NAME, "New template name:", initialvalue=tpl["name"])
+        if not name or not name.strip():
+            return
+        name = unique_name(name.strip(), [
+            x["name"] for x in self.store.data["templates"]
+            if x is not tpl])
+        old = tpl["name"]
+        tpl["name"] = name
+        for camp in self.store.data.get("campaigns", []):
+            if camp.get("template_id") == tpl.get("id") or \
+                    camp.get("template") == old:
+                camp["template"] = name
+        for prog in self.store.data.get(
+                "campaign_progress", {}).values():
+            if prog.get("template") == old:
+                prog["template"] = name
+        self.store.save(); self.refresh_all()
 
     def _delete_template(self):
         if not self._guard_not_sending("delete a template"):
@@ -6829,6 +6986,52 @@ class App(tk.Tk if tk is not None else object):
                     "odd" if i % 2 else "even",), values=row)
         ttk.Button(controls, text="Apply", style="Primary.TButton",
                    command=refill).pack(side="left", padx=6)
+        def export_csv():
+            path = filedialog.asksaveasfilename(
+                defaultextension=".csv", filetypes=[("CSV", "*.csv")],
+                initialfile=f"mailforge-analytics-"
+                f"{date.today().isoformat()}.csv")
+            if not path:
+                return
+            names = {c.get("id", ""): c.get("name", "")
+                     for c in self.store.data.get("campaigns", [])}
+            try:
+                stats = log_analytics(
+                    self.store.data["log"],
+                    date_from=from_var.get().strip(),
+                    date_to=to_var.get().strip(),
+                    include_seed_test=bool(seed_var.get()),
+                    campaign_names=names)
+            except ValueError as e:
+                messagebox.showerror(APP_NAME, str(e))
+                return
+            with open(path, "w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+                w.writerow(["group", "name", "sent", "failed",
+                            "skipped", "other"])
+                w.writerow(["Total", "all", stats["total"]["sent"],
+                            stats["total"]["failed"],
+                            stats["total"]["skipped"],
+                            stats["total"]["other"]])
+                for title, group in (
+                        ("Campaign", "by_campaign"),
+                        ("Campaign x variant", "by_campaign_variant"),
+                        ("Template", "by_template"),
+                        ("A/B variant", "by_variant"),
+                        ("Server", "by_server")):
+                    for key in sorted(stats[group], key=lambda k: str(
+                            stats[group][k].get("label", k))):
+                        b = stats[group][key]
+                        label = b.get("label", key)
+                        if group == "by_campaign_variant":
+                            label = (f"{label} — variant "
+                                     f"{b.get('variant','')}")
+                        w.writerow([title, csv_safe_cell(label),
+                                    b["sent"], b["failed"], b["skipped"],
+                                    b["other"]])
+            messagebox.showinfo(APP_NAME, f"Analytics saved:\n{path}")
+        ttk.Button(controls, text="Export CSV…",
+                   command=export_csv).pack(side="left", padx=6)
         refill()
         ttk.Button(dlg, text="Close", style="Primary.TButton",
                    command=dlg.destroy).pack(pady=6)

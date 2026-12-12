@@ -37,9 +37,15 @@ jobs:
             python-version: "3.12"
           - os: windows-latest
             python-version: "3.13"
+          - os: windows-latest
+            python-version: "3.14"
+          # README documents macOS/Linux runs, so macOS gets a leg.
+          - os: macos-latest
+            python-version: "3.12"
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      # SHA-pinned actions (v1.7 D): checkout v7, setup-python v7.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: ${{ matrix.python-version }}
       - name: "Compile the app (syntax check, no GUI, no sending)"
@@ -50,7 +56,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         run: |
           python -m pip install "ruff==0.17.7"
-          python -m ruff check mailforge-pro.py tests/
+          python -m ruff check mailforge-pro.py tests/ tools/
       - name: "GUI smoke (xvfb, Ubuntu 3.12 leg only)"
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         run: |
@@ -60,10 +66,19 @@ jobs:
       - name: "GUI smoke (Windows desktop session, 3.12 leg only)"
         if: matrix.os == 'windows-latest' && matrix.python-version == '3.12'
         run: python tests/gui_smoke.py
+      - name: "Packaging script builds a deterministic zip (Ubuntu 3.12 leg only)"
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        shell: bash
+        run: |
+          python tools/package_release.py --out-dir /tmp/pkg-check
+          cp /tmp/pkg-check/MailForge-Pro-*.zip /tmp/pkg-first.zip
+          python tools/package_release.py --out-dir /tmp/pkg-check
+          test "$(sha256sum /tmp/pkg-check/MailForge-Pro-*.zip | cut -d' ' -f1)" = "$(sha256sum /tmp/pkg-first.zip | cut -d' ' -f1)" || { echo "packaging is not reproducible"; exit 1; }
+          python tools/package_release.py --check /tmp/pkg-check/MailForge-Pro-*.zip
       - name: "Check release files are present"
         shell: bash
         run: |
-          for f in README.md LICENSE NOTICE RUN.bat START-HERE.txt README-FIRST-RUN.txt SEND-LIMITS.txt SETTINGS.txt sample-contacts.csv sample-template.txt mailforge_data.example.json screenshot.png SECURITY.md CONTRIBUTING.md docs/social-preview.png; do
+          for f in README.md LICENSE NOTICE RUN.bat START-HERE.txt README-FIRST-RUN.txt SEND-LIMITS.txt SETTINGS.txt sample-contacts.csv sample-template.txt mailforge_data.example.json screenshot.png SECURITY.md CONTRIBUTING.md WINDOWS-ACCEPTANCE.md docs/social-preview.png; do
             test -f "$f" || { echo "missing $f"; exit 1; }
           done
           # Changelog for the current APP_VERSION must exist; the
