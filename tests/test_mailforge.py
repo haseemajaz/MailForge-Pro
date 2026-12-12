@@ -1323,5 +1323,124 @@ class TestBundleA17(TempStoreCase):
         self.assertEqual(prog["sent_emails"], ["x@example.com"])
 
 
+class TestBundleB17(TempStoreCase):
+    """v1.7 B: portable workspace (M3), suppression normalisation
+    (M5), contact export/edit completeness (M12)."""
+
+    def test_workspace_export_relative_and_manifest_validated(self):
+        src = os.path.join(self.tmp.name, "a.txt")
+        with open(src, "w") as f:
+            f.write("data")
+        dest_dir = os.path.join(self.tmp.name, "attachments")
+        stored = mf.prepare_attachments([src], dest_dir=dest_dir)[0]
+        data = mf.empty_data()
+        data["campaigns"] = [dict(name="C", attachments=[stored])]
+        zip_path = os.path.join(self.tmp.name, "ws.zip")
+        self.assertEqual(mf.export_workspace(data, zip_path,
+                                             attachments_dir=dest_dir), 1)
+        import zipfile as _zf
+        with _zf.ZipFile(zip_path) as zf:
+            exported = json.loads(zf.read("mailforge_data.json"))
+            manifest = json.loads(zf.read("workspace-manifest.json"))
+        # Stored relative, not the exporter's absolute path (M3).
+        self.assertEqual(
+            exported["campaigns"][0]["attachments"],
+            [mf.relative_attachment_path(stored, self.tmp.name)])
+        self.assertEqual(manifest["app"], mf.APP_NAME)
+        self.assertEqual(manifest["schema_version"], mf.SCHEMA_VERSION)
+        # Import into a DIFFERENT folder: attachments land there.
+        dest_base = os.path.join(self.tmp.name, "elsewhere")
+        loaded, count = mf.import_workspace(zip_path, dest_base=dest_base)
+        self.assertEqual(count, 1)
+        rel = exported["campaigns"][0]["attachments"][0]
+        self.assertTrue(os.path.exists(os.path.join(dest_base, rel)))
+        self.assertEqual(loaded["campaigns"][0]["attachments"], [rel])
+        # Wrong-app manifest refused.
+        bad = os.path.join(self.tmp.name, "bad.zip")
+        with _zf.ZipFile(bad, "w") as zf:
+            zf.writestr("mailforge_data.json", "{}")
+            zf.writestr("workspace-manifest.json",
+                        json.dumps({"app": "Something Else"}))
+        with self.assertRaises(ValueError):
+            mf.import_workspace(bad, dest_base=dest_base)
+
+    def test_workspace_import_stages_before_touching_live(self):
+        # A workspace whose data is invalid must not touch the
+        # live attachments folder (M3 atomicity).
+        dest_base = os.path.join(self.tmp.name, "live")
+        live_att = os.path.join(dest_base, "attachments")
+        os.makedirs(live_att)
+        keep = os.path.join(live_att, "keep.txt")
+        with open(keep, "w") as f:
+            f.write("keep")
+        import zipfile as _zf
+        bad = os.path.join(self.tmp.name, "bad.zip")
+        with _zf.ZipFile(bad, "w") as zf:
+            zf.writestr("mailforge_data.json",
+                        json.dumps({"servers": "not-a-list"}))
+            zf.writestr("attachments/new.txt", "new")
+        with self.assertRaises(ValueError):
+            mf.import_workspace(bad, dest_base=dest_base)
+        self.assertTrue(os.path.exists(keep))
+        self.assertFalse(os.path.exists(
+            os.path.join(live_att, "new.txt")))
+
+    def test_suppression_normalised_on_load_and_suffix_warned(self):
+        data, err = mf.validate_data({
+            "blacklist": ["A@EXAMPLE.COM", "junk!!", "@co.uk",
+                          "user@example.com"],
+            "suppression": {"X@Example.com": {"reason": "unsub"},
+                            "bad entry": {"reason": "x"}}})
+        self.assertEqual(err, "")
+        self.assertEqual(data["blacklist"],
+                         ["@co.uk", "a@example.com",
+                          "user@example.com"])
+        self.assertIn("x@example.com", data["suppression"])
+        self.assertNotIn("bad entry", data["suppression"])
+        self.assertTrue(mf.is_public_suffix_entry("@co.uk"))
+        self.assertFalse(mf.is_public_suffix_entry("@example.com"))
+        self.assertEqual(mf.public_suffix_warnings(
+            ["@co.uk", "@example.com"]), ["@co.uk"])
+
+    def test_contact_export_fields_and_edit_validation(self):
+        contacts = [dict(email="a@example.com", name="A",
+                         custom_note="hi", consent_source="web"),
+                    dict(email="b@example.com", extra_flag="x")]
+        fields = mf.list_export_fields(contacts)
+        self.assertIn("custom_note", fields)
+        self.assertIn("extra_flag", fields)
+        self.assertEqual(fields[:3], ["email", "name", "company"])
+        self.assertEqual(
+            mf.validate_contact_edit("bad", [], ""), 
+            "That does not look like a valid email address.")
+        self.assertEqual(
+            mf.validate_contact_edit("b@example.com",
+                                     ["b@example.com"], ""),
+            "That email is already in this list.")
+        self.assertEqual(
+            mf.validate_contact_edit("c@example.com", [],
+                                     "12 Jan 2026"),
+            "Consent date must be YYYY-MM-DD (or blank).")
+        self.assertEqual(
+            mf.validate_contact_edit("c@example.com", [], "2026-01-12"),
+            "")
+        # Spaced duplicate headers collapse (M12).
+        parsed, _s, _n = mf.parse_contacts(
+            "email,first name\na@example.com,Ann\n")
+        self.assertEqual(parsed[0]["first_name"], "Ann")
+        self.assertNotIn("first name", parsed[0])
+
+    def test_validate_data_rejects_bad_template_schedule_cc(self):
+        base = {"templates": [{"name": "T", "format": "PDF"}]}
+        _d, err = mf.validate_data(base)
+        self.assertIn("format", err)
+        base = {"campaigns": [{"name": "C", "schedule_at": "tomorrow"}]}
+        _d, err = mf.validate_data(base)
+        self.assertIn("schedule_at", err)
+        base = {"campaigns": [{"name": "C", "cc": "not-an-email"}]}
+        _d, err = mf.validate_data(base)
+        self.assertIn("CC", err)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -78,6 +78,7 @@ import re
 import smtplib
 import ssl
 import shutil
+import tempfile
 import threading
 import time
 import zipfile
@@ -686,12 +687,60 @@ def validate_data(loaded):
     if not isinstance(suppression, dict) or not all(
             isinstance(v, dict) for v in suppression.values()):
         return None, "'suppression' must map entries to objects"
+    # v1.7 M5: normalise suppression keys (mixed case, bare
+    # domains) and drop junk blacklist entries on load, so a
+    # restored mixed-case key can never bypass the
+    # always-honoured suppression check.
+    _norm_suppression = {}
     for _entry, _meta in suppression.items():
         for key in ("reason", "source", "added", "updated"):
             if _meta.get(key) is not None and not isinstance(
                     _meta[key], str):
                 return None, f"suppression '{key}' must be text"
-    base["suppression"] = suppression
+        _norm = normalise_suppression_entry(_entry)
+        if not _norm:
+            continue
+        if _norm in _norm_suppression:
+            _old = _norm_suppression[_norm]
+            for key in ("reason", "source", "added", "updated"):
+                _old.setdefault(key, _meta.get(key, ""))
+        else:
+            _norm_suppression[_norm] = dict(_meta)
+    base["suppression"] = _norm_suppression
+    base["blacklist"] = sorted({
+        normalise_suppression_entry(x)
+        for x in base["blacklist"]} - {""})
+    # v1.7 M12/validate extras: template format, schedule/window
+    # formats, CC/BCC syntax, suppression key shape.
+    for tpl in base["templates"]:
+        if tpl.get("format") not in (None, "Plain text", "HTML"):
+            return None, f"template format {tpl.get('format')!r} is not recognised"
+    for camp in base["campaigns"]:
+        _sched = str(camp.get("schedule_at") or "").strip()
+        if _sched:
+            try:
+                datetime.strptime(_sched, "%Y-%m-%d %H:%M")
+            except ValueError:
+                return None, "campaign 'schedule_at' must be YYYY-MM-DD HH:MM"
+        for _w in (camp.get("window_start", ""), camp.get("window_end", "")):
+            _w = str(_w or "").strip()
+            if _w:
+                try:
+                    _h, _m = _w.split(":")
+                    if not (0 <= int(_h) < 24 and 0 <= int(_m) < 60):
+                        raise ValueError
+                except (ValueError, TypeError):
+                    return None, "campaign send window must be HH:MM"
+        for _field in ("cc", "bcc"):
+            _raw = camp.get(_field, "")
+            if _raw:
+                try:
+                    parse_address_list(_raw, _field.upper())
+                except ValueError as e:
+                    return None, str(e)
+    for _entry in base["suppression"]:
+        if normalise_suppression_entry(_entry) != _entry:
+            return None, f"suppression entry {_entry!r} is not normalised"
     theme = str(base["settings"].get("theme", "Light")).strip().lower()
     base["settings"]["theme"] = "Dark" if theme == "dark" else "Light"
     for key, value in loaded.items():
@@ -1516,12 +1565,41 @@ def log_analytics(log, date_from="", date_to="",
         cross[kind] += 1
     return result
 
+def relative_attachment_path(path, base_dir=None):
+    """Store attachment paths relative to the app folder when
+    they live under it (v1.7 M3): a workspace exported on one PC
+    must import on another, instead of pointing at the exporter's
+    absolute paths. Paths outside the app folder stay absolute."""
+    base = os.path.abspath(base_dir or BASE_DIR)
+    full = os.path.abspath(str(path or ""))
+    try:
+        rel = os.path.relpath(full, base)
+    except ValueError:
+        return str(path or "")
+    if rel == ".." or rel.startswith(".." + os.sep):
+        return str(path or "")
+    return rel.replace(os.sep, "/")
+
+
+def resolve_attachment_path(path, base_dir=None):
+    """Resolve a stored attachment path (relative or absolute)
+    to a real filesystem path."""
+    path = str(path or "")
+    if os.path.isabs(path):
+        return path
+    return os.path.join(base_dir or BASE_DIR, *path.split("/"))
+
+
 def _clean_attachment_name(name):
     """Recipient-visible filename: no hash prefix leaks (v1.6 M9).
-    Legacy stored names '<12-hex>-file.pdf' are cleaned too."""
+    Legacy stored names '<12-hex>-file.pdf' are cleaned too.
+    Non-ASCII letters are kept (v1.7): only control characters
+    and path separators are replaced."""
     base = os.path.basename(str(name or ""))
     base = re.sub(r"^[0-9a-f]{12}-", "", base)
-    base = re.sub(r"[^A-Za-z0-9._-]", "_", base)
+    base = "".join(ch if (ch.isalnum() or ch in "._- ") else "_"
+                   for ch in base)
+    base = base.strip()
     return base or "attachment"
 
 def copy_attachment(path, dest_dir=None):
@@ -1590,11 +1668,12 @@ def find_orphan_attachments(data, attachments_dir=None):
     attachments_dir = attachments_dir or os.path.join(
         BASE_DIR, "attachments")
     referenced = set()
+    _base = os.path.dirname(os.path.abspath(attachments_dir))
     for camp in (data or {}).get("campaigns", []):
         for path in camp.get("attachments", []) or []:
             referenced.add(os.path.abspath(
                 path if os.path.isabs(path)
-                else os.path.join(BASE_DIR, path)))
+                else os.path.join(_base, *str(path).split("/"))))
     orphans = []
     if os.path.isdir(attachments_dir):
         for root, _dirs, files in os.walk(attachments_dir):
@@ -1628,17 +1707,26 @@ def delete_orphan_attachments(paths, attachments_dir=None):
     return deleted
 
 def export_workspace(data, zip_path, attachments_dir=None):
-    """Full-workspace export (v1.6 M9): data JSON + attachments/
-    in one zip. Contains passwords — keep it private. Returns
-    the number of attachment files included."""
+    """Full-workspace export (v1.6 M9, portable v1.7 M3): data
+    JSON + attachments/ in one zip. Campaign attachment paths
+    are stored RELATIVE to the app folder, so the zip imports
+    on another PC/folder. Contains passwords — keep it private.
+    Returns the number of attachment files included."""
     attachments_dir = attachments_dir or os.path.join(
         BASE_DIR, "attachments")
     count = 0
+    export_data = copy.deepcopy(data)
+    for camp in export_data.get("campaigns", []):
+        camp["attachments"] = [
+            relative_attachment_path(p, os.path.dirname(
+                os.path.abspath(attachments_dir)))
+            for p in camp.get("attachments", []) or []]
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("mailforge_data.json", json.dumps(
-            data, indent=1, ensure_ascii=False, allow_nan=False))
+            export_data, indent=1, ensure_ascii=False, allow_nan=False))
         zf.writestr("workspace-manifest.json", json.dumps(dict(
             app=APP_NAME, version=APP_VERSION,
+            schema_version=SCHEMA_VERSION,
             exported=datetime.now().isoformat(timespec="seconds"))))
         if os.path.isdir(attachments_dir):
             for root, _dirs, files in os.walk(attachments_dir):
@@ -1661,6 +1749,7 @@ def import_workspace(zip_path, dest_base=None):
     dest_base. Returns (validated_data, attachment_count).
     Nothing is extracted if validation fails."""
     dest_base = dest_base or BASE_DIR
+    os.makedirs(dest_base, exist_ok=True)
     with zipfile.ZipFile(zip_path) as zf:
         infos = zf.infolist()
         if len(infos) > 10000:
@@ -1679,22 +1768,83 @@ def import_workspace(zip_path, dest_base=None):
                     f"Unexpected file in workspace zip: {name}")
         if "mailforge_data.json" not in names:
             raise ValueError("Workspace zip has no mailforge_data.json.")
+        if "workspace-manifest.json" in names:
+            try:
+                manifest = json.loads(zf.read(
+                    "workspace-manifest.json").decode("utf-8"))
+            except Exception:
+                raise ValueError("Workspace manifest is not valid JSON.")
+            if not isinstance(manifest, dict) \
+                    or manifest.get("app") != APP_NAME:
+                raise ValueError(
+                    "Workspace manifest is not a MailForge Pro export.")
+            _ms = manifest.get("schema_version")
+            if _ms is not None and (
+                    not isinstance(_ms, int) or _ms > SCHEMA_VERSION):
+                raise ValueError(
+                    "Workspace was exported by a newer MailForge Pro.")
         loaded = json.loads(zf.read("mailforge_data.json").decode(
             "utf-8"), parse_constant=_reject_constant)
         data, err = validate_data(loaded)
         if err:
             raise ValueError(f"Invalid workspace data: {err}")
+        # Extract attachments to a STAGING dir first (v1.7 M3):
+        # nothing live is touched until the whole zip validates.
+        staging = tempfile.mkdtemp(prefix=".import-staging-",
+                                   dir=dest_base)
         count = 0
-        for info, name in zip(infos, names):
-            if not name.startswith("attachments/") or name.endswith("/"):
-                continue
-            dest = os.path.join(dest_base, *name.split("/"))
-            os.makedirs(os.path.dirname(dest), exist_ok=True)
-            tmp = dest + f".{os.getpid()}.tmp"
-            with open(tmp, "wb") as fh:
-                fh.write(zf.read(info.filename))
-            os.replace(tmp, dest)
-            count += 1
+        try:
+            for info, name in zip(infos, names):
+                if not name.startswith("attachments/") or name.endswith("/"):
+                    continue
+                dest = os.path.join(staging, *name.split("/"))
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                tmp = dest + f".{os.getpid()}.tmp"
+                with open(tmp, "wb") as fh:
+                    fh.write(zf.read(info.filename))
+                os.replace(tmp, dest)
+                count += 1
+            # Rewrite absolute attachment paths (legacy exports)
+            # to the relative paths of the staged files.
+            staged_files = {}
+            for _root, _dirs, _files in os.walk(
+                    os.path.join(staging, "attachments")):
+                for _f in _files:
+                    _full = os.path.join(_root, _f)
+                    _rel = os.path.relpath(_full, staging).replace(
+                        os.sep, "/")
+                    staged_files[(_rel.rsplit("/", 1)[-2]
+                                  if "/" in _rel else "", _f)] = _rel
+            for camp in data.get("campaigns", []):
+                rewritten = []
+                for path in camp.get("attachments", []) or []:
+                    if not os.path.isabs(path):
+                        rewritten.append(path)
+                        continue
+                    _folder = os.path.basename(os.path.dirname(path))
+                    _file = os.path.basename(path)
+                    rewritten.append(staged_files.get(
+                        (_folder, _file),
+                        relative_attachment_path(path, dest_base)))
+                camp["attachments"] = rewritten
+            # Swap staged attachments in atomically: the current
+            # attachments/ is kept as a safety copy first.
+            live = os.path.join(dest_base, "attachments")
+            staged_att = os.path.join(staging, "attachments")
+            safety = None
+            if os.path.isdir(staged_att):
+                if os.path.isdir(live):
+                    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+                    safety = live + f".before-import-{stamp}"
+                    os.replace(live, safety)
+                try:
+                    os.replace(staged_att, live)
+                except Exception:
+                    if safety and os.path.isdir(safety):
+                        os.replace(safety, live)
+                    raise
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
     return data, count
 
 def parse_template_import(raw, filename=""):
@@ -1908,6 +2058,34 @@ def archive_pruned_log(removed, archive_dir, today=None):
     os.replace(tmp, archive)
     return archive
 
+def list_export_fields(contacts):
+    """CSV export columns (v1.7 M12): the canonical fields first,
+    then every custom column any contact carries, so export no
+    longer silently drops custom data."""
+    fields = ["email", "name", "company", "city", "country", "tags",
+              "consent_source", "consent_date"]
+    extra = sorted({k for c in contacts or [] for k in c
+                    if k not in fields})
+    return fields + extra
+
+
+def validate_contact_edit(new_email, other_emails, consent_date=""):
+    """Validate an edited contact's email / consent date.
+    Returns an error string, or '' when fine (v1.7 M12)."""
+    email = str(new_email or "").strip().lower()
+    if not EMAIL_RE.match(email):
+        return "That does not look like a valid email address."
+    if email in {str(e).strip().lower() for e in other_emails or []}:
+        return "That email is already in this list."
+    value = str(consent_date or "").strip()
+    if value:
+        try:
+            date.fromisoformat(value)
+        except ValueError:
+            return "Consent date must be YYYY-MM-DD (or blank)."
+    return ""
+
+
 def merge_contacts(existing, incoming):
     """Merge contact lists deduped by email; existing wins.
     Returns (merged, added_count)."""
@@ -2040,7 +2218,10 @@ def parse_contacts(raw):
         headers, data_rows = [], rows[1:]
         seen = {}
         for h in first:
-            h = h or "column"
+            # Normalise "first name" -> "first_name" so spaced
+            # duplicate headers collapse instead of coexisting
+            # alongside their normalised twin (v1.7 M12).
+            h = re.sub(r"\s+", "_", (h or "column").strip().lower())
             seen[h] = seen.get(h, 0) + 1
             headers.append(h if seen[h] == 1 else f"{h}_{seen[h]}")
     else:
@@ -2155,6 +2336,34 @@ def parse_suppression_import(text):
         source = parts[2].strip() if len(parts) > 2 else "import"
         rows.append((entry, reason, source or "import"))
     return rows
+
+# Second-level public suffixes (a small curated set): a domain
+# entry like @co.uk would suppress a whole public suffix, which
+# is almost never what the user meant (v1.7 M5).
+PUBLIC_SUFFIXES = frozenset({
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk",
+    "com.au", "net.au", "org.au", "co.nz", "org.nz", "co.jp",
+    "co.in", "co.za", "com.br", "com.cn", "co.kr", "com.mx",
+    "com.ar", "com.tr", "co.il", "com.sg", "com.hk", "com.tw",
+    "co.th", "com.ph", "com.my", "com.vn", "com.pl", "com.es",
+    "com.de", "com.fr", "com.it", "com.nl", "com.be", "com.ch",
+    "com.se", "com.no", "com.dk", "com.fi", "com.pt", "com.gr",
+    "com.ie", "com.ru", "com.ua", "com.eg", "com.ng", "com.ke",
+    "co.ke", "com.gh", "com.pk", "com.bd", "com.np", "com.lk",
+})
+
+
+def is_public_suffix_entry(entry):
+    """True when a domain suppression entry is a public suffix
+    (e.g. @co.uk) — suppressing it would block a whole suffix."""
+    domain = str(entry or "").strip().lower().lstrip("@")
+    return domain in PUBLIC_SUFFIXES
+
+
+def public_suffix_warnings(entries):
+    """Entries in the list that are public-suffix-like."""
+    return [e for e in entries if is_public_suffix_entry(e)]
+
 
 def suppression_match(email, entries):
     """Return the entry matching email, or ''. A domain entry
@@ -2448,18 +2657,26 @@ def build_message(server, contact, template, reply_to=None, footer="",
     return msg
 
 _ATTACH_CACHE = {}
+_ATTACH_CACHE_BYTES = [0]  # mutable total, so eviction is bounded
+
 
 def _attachment_bytes(path):
     # Bytes cached by path+mtime+size: no re-read per recipient.
+    # Bounded to 20 entries AND 64 MB total (v1.7): a campaign
+    # with many large attachments must not grow RAM unbounded.
     stat = os.stat(path)
     key = (os.path.abspath(path), stat.st_mtime_ns, stat.st_size)
     data = _ATTACH_CACHE.get(key)
     if data is None:
         with open(path, "rb") as fh:
             data = fh.read()
-        if len(_ATTACH_CACHE) >= 20:
-            _ATTACH_CACHE.clear()
+        while (_ATTACH_CACHE and
+               (_ATTACH_CACHE_BYTES[0] + len(data) > 64 * 1024 * 1024
+                or len(_ATTACH_CACHE) >= 20)):
+            _old_key, _old = _ATTACH_CACHE.pop(next(iter(_ATTACH_CACHE)))
+            _ATTACH_CACHE_BYTES[0] -= len(_old)
         _ATTACH_CACHE[key] = data
+        _ATTACH_CACHE_BYTES[0] += len(data)
     return data
 
 def send_one(server, contact, template, reply_to=None, **message_kwargs):
@@ -3229,6 +3446,54 @@ class App(tk.Tk if tk is not None else object):
         except Exception as e:
             messagebox.showerror(APP_NAME, f"Restore failed:\n{e}")
 
+    def _backup_files(self):
+        """Rotating backup files MailForge itself created."""
+        backup_dir = os.path.join(BASE_DIR, "backups")
+        if not os.path.isdir(backup_dir):
+            return []
+        return sorted(
+            (os.path.join(backup_dir, f) for f in os.listdir(backup_dir)
+             if f.startswith("mailforge-backup-")
+             and f.endswith(".json")),
+            reverse=True)
+
+    def _refresh_backups(self):
+        if not hasattr(self, "_backup_listbox"):
+            return
+        self._backup_listbox.delete(0, "end")
+        for path in self._backup_files():
+            self._backup_listbox.insert("end", os.path.basename(path))
+
+    def _restore_backup(self):
+        """Restore a rotating backup: safety-copy the current
+        data first, then replace it atomically (v1.7 B)."""
+        if not self._guard_not_sending("restore a backup"):
+            return
+        if not hasattr(self, "_backup_listbox"):
+            return
+        sel = self._backup_listbox.curselection()
+        if not sel:
+            messagebox.showinfo(APP_NAME, "Select a backup first.")
+            return
+        path = self._backup_files()[sel[0]]
+        if not messagebox.askyesno(
+                APP_NAME, f"Restore backup {os.path.basename(path)}? "
+                "Current data is kept as a safety copy first."):
+            return
+        try:
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            safety = DATA_FILE + f".before-restore-{stamp}"
+            if os.path.exists(DATA_FILE):
+                atomic_copy(DATA_FILE, safety)
+            atomic_copy(path, DATA_FILE)
+            self.store = Store()
+            self._apply_theme(); self.refresh_all()
+            messagebox.showinfo(
+                APP_NAME, f"Backup restored. Safety copy: {safety}")
+        except Exception as e:
+            messagebox.showerror(
+                APP_NAME, f"Restore failed; current data kept:\n{e}")
+
     def _update_button_states(self):
         """State-aware enabling (V6): selection actions need a
         selection; Pause/Stop need a running campaign."""
@@ -3842,26 +4107,37 @@ class App(tk.Tk if tk is not None else object):
         dlg = tk.Toplevel(self); dlg.title("Edit contact")
         dlg.configure(background=self._palette["bg"])
         entries = {}
-        for row, (key, label) in enumerate([
-                ("name", "Name"), ("company", "Company"),
-                ("city", "City"), ("country", "Country"),
-                ("tags", "Tags (comma separated)"),
-                ("consent_source", "Consent source (how they agreed)"),
-                ("consent_date", "Consent date (YYYY-MM-DD)")]):
-            ttk.Label(dlg, text=label).grid(
+        _canonical = ["email", "name", "company", "city", "country",
+                      "tags", "consent_source", "consent_date"]
+        _labels = {"email": "Email", "name": "Name",
+                   "company": "Company", "city": "City",
+                   "country": "Country",
+                   "tags": "Tags (comma separated)",
+                   "consent_source": "Consent source (how they agreed)",
+                   "consent_date": "Consent date (YYYY-MM-DD)"}
+        _extra = sorted(k for k in contact if k not in _canonical)
+        _fields = _canonical + _extra
+        for row, key in enumerate(_fields):
+            ttk.Label(dlg, text=_labels.get(key, key)).grid(
                 row=row, column=0, sticky="w", padx=8, pady=3)
             entry = ttk.Entry(dlg, width=44)
             entry.insert(0, contact.get(key, ""))
             entry.grid(row=row, column=1, padx=8, pady=3)
             entries[key] = entry
-        ttk.Label(dlg, text=f"Email: {contact.get('email','')} "
-                  "(change via remove + add)").grid(
-                      row=7, column=0, columnspan=2, padx=8, pady=4)
         def save():
+            _others = [c.get("email", "") for c in lst["contacts"]
+                       if c is not contact]
+            _err = validate_contact_edit(
+                entries["email"].get(), _others,
+                entries["consent_date"].get())
+            if _err:
+                messagebox.showerror(APP_NAME, _err)
+                return
             for key, entry in entries.items():
                 contact[key] = entry.get().strip()
             self.store.save(); dlg.destroy(); self.refresh_all()
-        bar = ttk.Frame(dlg); bar.grid(row=8, column=0, columnspan=2, pady=8)
+        bar = ttk.Frame(dlg); bar.grid(
+            row=len(_fields), column=0, columnspan=2, pady=8)
         ttk.Button(bar, text="Save", style="Primary.TButton",
                    command=save).pack(side="left")
         ttk.Button(bar, text="Cancel", command=dlg.destroy).pack(
@@ -3932,8 +4208,7 @@ class App(tk.Tk if tk is not None else object):
             initialfile=f"{lst['name']}.csv")
         if not path:
             return
-        fields = ["email", "name", "company", "city", "country", "tags",
-                  "consent_source", "consent_date"]
+        fields = list_export_fields(lst["contacts"])
         with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f); w.writerow(fields)
             for c in lst["contacts"]:
@@ -3961,6 +4236,8 @@ class App(tk.Tk if tk is not None else object):
         # Group 5: non-destructive. The original list is kept; the
         # filtered contacts go into a NEW list, only after a confirm
         # dialog showing before -> after.
+        if not self._guard_not_sending("filter a list"):
+            return
         lst = self._current_list()
         if not lst:
             return
@@ -4338,6 +4615,7 @@ class App(tk.Tk if tk is not None else object):
                 entries.append(entry)
             else:
                 invalid += 1
+        _suffix = public_suffix_warnings(entries)
         self.store.data["blacklist"] = []
         add_suppression(self.store.data, entries, source="manual edit",
                         update_existing=False)
@@ -4350,6 +4628,12 @@ class App(tk.Tk if tk is not None else object):
         self._black_rendered = None
         self.refresh_all()
         self._refresh_blacklist(force=True)
+        if _suffix:
+            messagebox.showwarning(
+                APP_NAME, "These entries suppress a whole public "
+                "suffix (e.g. @co.uk covers every .co.uk domain) — "
+                "check they are really what you meant:\n\n"
+                + "\n".join(_suffix))
         messagebox.showinfo(
             APP_NAME, f"Suppression list saved ({len(entries)} entries"
             + (f", {invalid} invalid line(s) ignored" if invalid else "")
@@ -4379,6 +4663,13 @@ class App(tk.Tk if tk is not None else object):
         self._black_rendered = None
         self.refresh_all()
         self._refresh_blacklist(force=True)
+        _suffix = public_suffix_warnings([e for e, _r, _s in rows])
+        if _suffix:
+            messagebox.showwarning(
+                APP_NAME, "These imported entries suppress a whole "
+                "public suffix (e.g. @co.uk covers every .co.uk "
+                "domain) — check they are really what you meant:\n\n"
+                + "\n".join(_suffix))
         messagebox.showinfo(
             APP_NAME, f"Imported {added} new suppression entr(ies) "
             f"({len(rows)} in file).")
@@ -4995,6 +5286,11 @@ class App(tk.Tk if tk is not None else object):
                 options.get("attachments") or [])
         except Exception as e:
             messagebox.showerror(APP_NAME, str(e)); return
+        # Stored relative to the app folder (v1.7 M3): the saved
+        # campaign (and any workspace export) stays portable.
+        options["attachments"] = [
+            relative_attachment_path(a)
+            for a in options["attachments"]]
         self.camp_attachments.delete(0, "end")
         self.camp_attachments.insert(
             0, format_attachment_field(options["attachments"]))
@@ -5806,6 +6102,19 @@ class App(tk.Tk if tk is not None else object):
         ttk.Button(bar2, text="Attachment orphans…",
                    command=self._orphan_attachments_dialog).pack(
                        side="left")
+        # Backup restore points (v1.7 B): list the rotating
+        # backups/ files so an older data file can be restored
+        # without hunting in the folder.
+        ttk.Label(parent, text="Backup restore points",
+                  style="Heading.TLabel").pack(anchor="w", pady=(8, 2))
+        self._backup_listbox = tk.Listbox(parent, height=5)
+        self._backup_listbox.pack(fill="x")
+        _bbar = ttk.Frame(parent); _bbar.pack(fill="x", pady=(4, 10))
+        ttk.Button(_bbar, text="Refresh list",
+                   command=self._refresh_backups).pack(side="left")
+        ttk.Button(_bbar, text="Restore selected backup…",
+                   command=self._restore_backup).pack(side="left", padx=6)
+        self._refresh_backups()
         self._wrap_label(parent, (
             "Keyboard shortcuts: Ctrl+1…Ctrl+9 switch tabs, F5 "
             "refreshes, Ctrl+T toggles theme, Ctrl+F focuses the "
@@ -5821,6 +6130,8 @@ class App(tk.Tk if tk is not None else object):
                 anchor="w", fill="x")
 
     def _export_workspace(self):
+        if not self._guard_not_sending("export the workspace"):
+            return
         if not messagebox.askyesno(
                 APP_NAME, "The workspace zip contains your data "
                 "(including SMTP passwords) plus attachments/. "
@@ -5890,6 +6201,8 @@ class App(tk.Tk if tk is not None else object):
         body.config(state="disabled")
         bar = ttk.Frame(dlg); bar.pack(pady=6)
         def delete_orphans():
+            if not self._guard_not_sending("delete orphan attachments"):
+                return
             if orphans and messagebox.askyesno(
                     APP_NAME, f"Delete {len(orphans)} orphaned "
                     "attachment file(s)?", parent=dlg):
