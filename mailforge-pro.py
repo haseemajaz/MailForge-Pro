@@ -663,7 +663,13 @@ def validate_data(loaded):
         tpl = _by_id["templates"].get(prog.get("template_id", ""))
         if tpl:
             prog["template"] = tpl["name"]
-        if prog.get("name") and prog.get("list") and prog.get("template"):
+        # v1.7 H3: progress is keyed by stable campaign id when
+        # one is stored, so a rename can never orphan resume state.
+        if prog.get("campaign_id"):
+            _key = progress_key_for(prog["campaign_id"], prog.get("name", ""),
+                                    prog.get("list", ""),
+                                    prog.get("template", ""))
+        elif prog.get("name") and prog.get("list") and prog.get("template"):
             _key = progress_key(prog["name"], prog["list"],
                                 prog["template"])
         if _key in _new_progress:  # merge, never lose resume state
@@ -988,6 +994,8 @@ def _smtp_code(err):
     """SMTP reply code from the exception itself, never scraped from
     message text (T10: a port/date/address fragment must not be
     mistaken for a reply code)."""
+    if isinstance(err, ConnectPhaseError):
+        err = err.original
     code = getattr(err, "smtp_code", None)
     if isinstance(code, int):
         return code
@@ -1028,6 +1036,8 @@ def _is_disconnect_error(err):
 def _is_transient_error(err):
     """True for failures worth retrying: SMTP 4xx, disconnects,
     timeouts and temporary network errors. 5xx is permanent (T9/T10)."""
+    if isinstance(err, ConnectPhaseError):
+        err = err.original
     code = _smtp_code(err)
     if code is not None:
         return 400 <= code < 500
@@ -1048,27 +1058,73 @@ def _close_conn(conn):
         except Exception:
             pass
 
+class LocalBuildError(Exception):
+    """The message itself could not be built (bad From, missing
+    attachment, invalid header) — no server was involved, so no
+    recipient may be failed and no other server can help (v1.7 M1).
+    Carries the original exception in .original."""
+    def __init__(self, original):
+        super().__init__(str(original))
+        self.original = original
+
+
+class ConnectPhaseError(Exception):
+    """The connection/login phase failed (timeout, refused,
+    greeting, SSL) — certainly before any message was accepted,
+    so failover cannot duplicate mail (v1.7 M1). Carries the
+    original exception in .original."""
+    def __init__(self, original):
+        super().__init__(str(original))
+        self.original = original
+
+
+def send_message_checked(conn, msg):
+    """Send one message, returning the refused-recipients dict
+    smtplib returns ({address: (code, response)}). An empty dict
+    means every recipient accepted. SMTPRecipientsRefused (all
+    recipients refused) is normalised to the same dict instead of
+    raising, so callers can tell partial from total refusal."""
+    try:
+        refused = conn.send_message(msg)
+    except smtplib.SMTPRecipientsRefused as e:
+        return dict(e.recipients or {})
+    return dict(refused or {})
+
+
 def send_via_cached(server, contact, template, conns, reply_to=None, **message_kwargs):
     """Group 2: reuse one SMTP connection per server per campaign.
     conns maps server id -> open connection. On failure the cached
     connection is closed and dropped, so the next attempt reconnects.
-    Returns (True, "") or raises the original exception."""
+    Returns (True, "", refused) where refused maps refused
+    recipients to (code, response); raises on other failures.
+    A refused To is a recipient failure, NOT a server failure —
+    the message was partially delivered, so it must never be
+    retried (v1.7 H1)."""
     key = server.get("id") or server.get("host")
     conn = conns.get(key)
     if conn is None:
-        conn = smtp_connect(server)
+        try:
+            conn = smtp_connect(server)
+        except Exception as e:
+            raise ConnectPhaseError(e) from e
         conns[key] = conn
     try:
-        conn.send_message(build_message(server, contact, template, reply_to=reply_to, **message_kwargs))
+        msg = build_message(server, contact, template,
+                            reply_to=reply_to, **message_kwargs)
+    except Exception as e:
+        raise LocalBuildError(e) from e
+    try:
+        refused = send_message_checked(conn, msg)
     except Exception:
         _close_conn(conn)
         conns.pop(key, None)
         raise
-    return True, ""
+    return True, "", refused
 
 def send_with_retry(server, contact, template, conns, stop_check=None, max_attempts=3, reply_to=None, **message_kwargs):
-    """Retry transient failures; returns (ok, error, attempts)."""
-    ok, err, attempts, _exc = send_with_retry_ex(
+    """Retry transient failures; returns (ok, error, attempts).
+    Partial-refusal info is available via send_with_retry_ex."""
+    ok, err, attempts, _exc, _refused = send_with_retry_ex(
         server, contact, template, conns, stop_check=stop_check,
         max_attempts=max_attempts, reply_to=reply_to, **message_kwargs)
     return ok, err, attempts
@@ -1076,6 +1132,8 @@ def send_with_retry(server, contact, template, conns, stop_check=None, max_attem
 def is_server_level_error(err):
     """Auth/connect failures implicate the server, not the
     recipient (v1.5 B2 circuit breaker)."""
+    if isinstance(err, ConnectPhaseError):
+        return True
     if isinstance(err, smtplib.SMTPAuthenticationError):
         return True
     if _smtp_code(err) in (421, 454, 530, 535, 538):
@@ -1086,37 +1144,92 @@ def is_server_level_error(err):
 
 def is_pre_send_error(err):
     """Failures that certainly happened before any message was
-    accepted, so trying another server cannot duplicate mail."""
+    accepted, so trying another server cannot duplicate mail.
+    Includes the connect phase (timeout, greeting 421/454, SSL,
+    disconnect during connect/login) and greeting failures —
+    none of them can have accepted a message (v1.7 M1)."""
+    if isinstance(err, ConnectPhaseError):
+        return True
     return isinstance(err, (smtplib.SMTPAuthenticationError,
                             ConnectionRefusedError)) or \
-        _smtp_code(err) in (530, 535, 538) or \
+        _smtp_code(err) in (421, 454, 530, 535, 538) or \
         type(err).__name__ in ("gaierror", "SMTPConnectError")
+
+def refused_for(recipient, refused):
+    """(code, response) for one recipient in a refused dict,
+    case-insensitively, or None."""
+    target = str(recipient or "").strip().lower()
+    for addr, value in (refused or {}).items():
+        if str(addr).strip().lower() == target:
+            return value
+    return None
+
 
 def send_with_retry_ex(server, contact, template, conns,
                        stop_check=None, max_attempts=3, reply_to=None,
                        **message_kwargs):
-    """send_with_retry plus the final exception, for the circuit
-    breaker / suppression logic. Returns (ok, error, attempts, exc)."""
+    """send_with_retry plus the final exception and the refused
+    recipients, for the circuit breaker / suppression logic.
+    Returns (ok, error, attempts, exc, refused).
+    A refused To (even with CC/BCC accepted) is a recipient
+    failure, returned as ok=False with the refusal code — it is
+    NEVER retried, because part of the message was delivered
+    (v1.7 H1). A refusal of only CC/BCC returns ok=True with
+    the refused dict, so the worker can count only the accepted
+    recipients."""
     last_err, last_exc = "", None
+    to_addr = str((contact or {}).get("email", "")).strip().lower()
     for attempt in range(1, max_attempts + 1):
         try:
-            send_via_cached(server, contact, template, conns,
-                            reply_to=reply_to, **message_kwargs)
-            return True, "", attempt, None
-        except Exception as e:
-            last_err, last_exc = _friendly_error(e), e
+            _ok, _err, refused = send_via_cached(
+                server, contact, template, conns,
+                reply_to=reply_to, **message_kwargs)
+            if refused:
+                entry = refused_for(to_addr, refused)
+                if entry is not None:
+                    code = entry[0] if isinstance(
+                        entry, (tuple, list)) and entry else None
+                    resp = entry[1] if isinstance(
+                        entry, (tuple, list)) and len(entry) > 1 else ""
+                    if isinstance(resp, bytes):
+                        resp = resp.decode("utf-8", "replace")
+                    return (False,
+                            f"Recipient refused ({code}): {resp}".strip(),
+                            attempt, None, dict(refused))
+                return True, "", attempt, None, dict(refused)
+            return True, "", attempt, None, {}
+        except LocalBuildError as e:
+            # The message could not be built: no server can help
+            # and no recipient may be failed (v1.7 M1).
+            return False, _friendly_error(e.original), attempt, e, {}
+        except ConnectPhaseError as cpe:
+            e = cpe.original
+            last_err, last_exc = _friendly_error(e), cpe
             if attempt >= max_attempts or not _is_transient_error(e) \
                     or (is_server_level_error(e)
                         and not _is_disconnect_error(e)):
-                return False, last_err, attempt, e
+                return False, last_err, attempt, cpe, {}
             wait = 2.0 if attempt == 1 else 5.0
             end = time.time() + wait
             while time.time() < end:
                 if stop_check and stop_check():
                     return (False, last_err + " (stopped during retry wait)",
-                            attempt, e)
+                            attempt, cpe, {})
                 time.sleep(0.2)
-    return False, last_err, max_attempts, last_exc
+        except Exception as e:
+            last_err, last_exc = _friendly_error(e), e
+            if attempt >= max_attempts or not _is_transient_error(e) \
+                    or (is_server_level_error(e)
+                        and not _is_disconnect_error(e)):
+                return False, last_err, attempt, e, {}
+            wait = 2.0 if attempt == 1 else 5.0
+            end = time.time() + wait
+            while time.time() < end:
+                if stop_check and stop_check():
+                    return (False, last_err + " (stopped during retry wait)",
+                            attempt, e, {})
+                time.sleep(0.2)
+    return False, last_err, max_attempts, last_exc, {}
 
 def effective_daily_limit(server, today=None):
     """Daily cap after the warm-up ramp (v1.5 B): a new server
@@ -1876,9 +1989,21 @@ def capacity_plan(need, remaining_today, full_daily_cap, delay=0,
 
 def progress_key(name, list_name="", template_name=""):
     """Resume identity (T5): campaign name + list + template, so
-    reusing a name with a different list never skips people."""
+    reusing a name with a different list never skips people.
+    Legacy key — new campaigns use progress_key_for() below."""
     return "|".join(str(x or "").strip().lower()
                     for x in (name, list_name, template_name))
+
+
+def progress_key_for(campaign_id, name, list_name="", template_name=""):
+    """Resume identity (v1.7 H3): keyed by the STABLE campaign id,
+    so renaming a half-sent campaign can never orphan its resume
+    progress and re-mail everyone already sent. Campaigns without
+    an id yet fall back to the legacy name key."""
+    cid = str(campaign_id or "").strip()
+    if cid:
+        return f"id:{cid}"
+    return progress_key(name, list_name, template_name)
 
 _CONTACT_FIELDS = ("email", "name", "company", "city", "country")
 
@@ -2338,16 +2463,20 @@ def _attachment_bytes(path):
     return data
 
 def send_one(server, contact, template, reply_to=None, **message_kwargs):
-    """Send one real email. Returns (True,'') or (False, error)."""
+    """Send one real email. Returns (True, "", refused) — refused
+    maps refused recipients to (code, response); an empty dict
+    means everyone accepted (v1.7 H1). Raises on other failures."""
     conn = smtp_connect(server)
     try:
-        conn.send_message(build_message(server, contact, template, reply_to=reply_to, **message_kwargs))
+        refused = send_message_checked(
+            conn, build_message(server, contact, template,
+                                reply_to=reply_to, **message_kwargs))
     finally:
         try:
             conn.quit()
         except Exception:
             pass
-    return True, ""
+    return True, "", refused
 
 def test_server(server):
     conn = smtp_connect(server)
@@ -2388,6 +2517,7 @@ class App(tk.Tk if tk is not None else object):
         self._schedule_notice = ""
         self._schedule_declined = set()
         self._schedule_retry_after = {}
+        self._loaded_campaign_id = ""
         self._last_input_error = ""
         self.dash_notice = None
         self.send_log = None
@@ -4868,10 +4998,19 @@ class App(tk.Tk if tk is not None else object):
         self.camp_attachments.delete(0, "end")
         self.camp_attachments.insert(
             0, format_attachment_field(options["attachments"]))
-        existing = next((c for c in self.store.data["campaigns"]
-                         if c["name"] == name), None)
+        loaded_id = getattr(self, "_loaded_campaign_id", "")
+        existing = None
+        if loaded_id:
+            existing = next(
+                (c for c in self.store.data["campaigns"]
+                 if c.get("id") == loaded_id), None)
+        if existing is None:
+            existing = next((c for c in self.store.data["campaigns"]
+                             if c["name"] == name), None)
         camp = dict(
-            # Stable identity preserved on save (v1.6 M2).
+            # Stable identity preserved on save (v1.6 M2); saving
+            # under an edited name updates the loaded campaign
+            # instead of forking a second one (v1.7 H3).
             id=existing.get("id") if existing else new_id("c"),
             name=name, list=lst["name"], template=tpl["name"],
             list_id=lst.get("id", ""), template_id=tpl.get("id", ""),
@@ -4883,14 +5022,17 @@ class App(tk.Tk if tk is not None else object):
         camp["cc"] = options.get("cc_text", "")
         camp["bcc"] = options.get("bcc_text", "")
         self.store.data["campaigns"] = [
-            c for c in self.store.data["campaigns"] if c["name"] != name]
+            c for c in self.store.data["campaigns"]
+            if c.get("id") != camp["id"]]
         self.store.data["campaigns"].append(camp)
+        self._loaded_campaign_id = camp["id"]
         self.store.save(); self.refresh_all()
         messagebox.showinfo(APP_NAME, f"Campaign '{name}' saved.")
 
     def _load_campaign(self):
         c = next((x for x in self.store.data["campaigns"]
                   if x["name"] == self.camp_saved.get()), None)
+        self._loaded_campaign_id = c.get("id", "") if c else ""
         if c:
             self.camp_name.delete(0, "end"); self.camp_name.insert(0, c["name"])
             _lst = next((x for x in self.store.data["lists"]
@@ -4930,6 +5072,7 @@ class App(tk.Tk if tk is not None else object):
             [c["name"] for c in self.store.data["campaigns"]])
         clone["schedule_at"] = ""  # a clone never fires unexpectedly
         self.store.data["campaigns"].append(clone)
+        self._loaded_campaign_id = clone["id"]
         self.store.save(); self.refresh_all()
         messagebox.showinfo(APP_NAME, f"Cloned as '{clone['name']}'.")
 
@@ -4947,6 +5090,12 @@ class App(tk.Tk if tk is not None else object):
                 name.strip(),
                 [c["name"] for c in self.store.data["campaigns"]
                  if c is not camp])
+            # Resume progress is keyed by campaign id, so the
+            # rename cannot orphan it; keep its label in step.
+            for prog in self.store.data.get(
+                    "campaign_progress", {}).values():
+                if prog.get("campaign_id") == camp.get("id"):
+                    prog["name"] = camp["name"]
             self.store.save(); self.refresh_all()
 
     def _delete_campaign(self):
@@ -4956,6 +5105,8 @@ class App(tk.Tk if tk is not None else object):
         if camp and messagebox.askyesno(
                 APP_NAME, f"Delete campaign '{camp['name']}'?"):
             self.store.data["campaigns"].remove(camp)
+            if getattr(self, "_loaded_campaign_id", "") == camp.get("id"):
+                self._loaded_campaign_id = ""
             self.store.save(); self.refresh_all()
 
     # ---------------- Send engine (real SMTP, limits enforced) -----
@@ -5116,6 +5267,54 @@ class App(tk.Tk if tk is not None else object):
                 + "\n".join("⚠ " + t for t in warnings)
                 + "\n\nSend anyway?"):
             return False
+        # Attachments are prepared inside the validation phase
+        # (v1.7 M2): a missing/oversize file must block the send
+        # BEFORE any resume state is touched.
+        try:
+            options["attachments"] = prepare_attachments(
+                options.get("attachments") or [])
+        except Exception as e:
+            return self._send_problem(
+                f"Attachment problem: {e} Nothing was sent; "
+                "resume state unchanged.", auto)
+        # Stable campaign identity, resolved BEFORE the resume
+        # decision (v1.7 H3): the loaded/scheduled campaign's id,
+        # else an id already persisted in progress, else a new id.
+        loaded_id = getattr(self, "_loaded_campaign_id", "") or (
+            scheduled_campaign or {}).get("id", "")
+        saved = None
+        if loaded_id:
+            saved = next((c for c in self.store.data["campaigns"]
+                          if c.get("id") == loaded_id), None)
+        if saved is None:
+            saved = next((c for c in self.store.data["campaigns"]
+                          if c["name"] == camp_name), None)
+        campaign_id = saved.get("id", "") if saved else ""
+        key = None
+        prog = None
+        legacy_key = None
+        if campaign_id:
+            for _k, _v in self.store.data.get(
+                    "campaign_progress", {}).items():
+                if _v.get("campaign_id") == campaign_id:
+                    key, prog = _k, _v
+                    break
+        if key is None:
+            legacy_key = progress_key(camp_name, lst["name"], tpl["name"])
+            prog = self._progress(legacy_key)
+            if prog is None:
+                legacy = self._progress(camp_name)
+                if legacy and legacy.get("list", "") in (
+                        "", lst["name"]) and legacy.get("template", "") in (
+                        "", tpl["name"]):
+                    prog, legacy_key = legacy, camp_name
+            if not campaign_id:
+                campaign_id = (prog.get("campaign_id")
+                               if prog else None) or new_id("c")
+            key = progress_key_for(campaign_id, camp_name,
+                                   lst["name"], tpl["name"])
+        options["campaign_name"] = camp_name
+        options["campaign_id"] = campaign_id
         if options.get("dry_run"):
             sendable, n_black, n_invalid = self._sendable_contacts(lst)
             servers_deduped = dedupe_servers(
@@ -5123,28 +5322,21 @@ class App(tk.Tk if tk is not None else object):
             caps = [self.store.remaining(x) for x in servers_deduped]
             remaining = (None if any(c is None for c in caps)
                          else sum(caps))
-            options["campaign_name"] = camp_name
-            saved = next((c for c in self.store.data["campaigns"]
-                          if c["name"] == camp_name), None)
-            options["campaign_id"] = saved.get("id", "") if saved else ""
             summary = dry_run_summary(sendable, n_black, n_invalid,
                                       options, remaining)
             if auto:
+                # A scheduled dry-run is parked explicitly (v1.7
+                # M4): it is consumed, not retried forever.
+                if scheduled_campaign is not None:
+                    scheduled_campaign["schedule_at"] = ""
+                    self.store.save()
                 self._set_schedule_notice(
                     f"Dry run for '{camp_name}':\n" + summary)
-                return False  # schedule kept; retry throttled (H3)
+                return False
             self._say(summary)
             messagebox.showinfo(APP_NAME, summary)
             return True
         # --- resume decision (still no mutation until chosen) ---
-        key = progress_key(camp_name, lst["name"], tpl["name"])
-        prog = self._progress(key)
-        legacy_key = None
-        if prog is None:
-            legacy = self._progress(camp_name)
-            if legacy and legacy.get("list", "") in ("", lst["name"]) \
-                    and legacy.get("template", "") in ("", tpl["name"]):
-                prog, legacy_key = legacy, camp_name
         already = prog.get("sent_emails", []) if prog else []
         failed_before = prog.get("failed_emails", []) if prog else []
         resume_emails = set()
@@ -5163,7 +5355,7 @@ class App(tk.Tk if tk is not None else object):
             else:
                 start_over = True
         # --- mutation phase: everything validated above ---
-        if legacy_key:
+        if legacy_key and legacy_key != key and prog is not None:
             self.store.data["campaign_progress"][key] = prog
             self.store.data["campaign_progress"].pop(legacy_key, None)
         if start_over:
@@ -5178,22 +5370,7 @@ class App(tk.Tk if tk is not None else object):
         p["list_id"] = lst.get("id", "")
         p["template_id"] = tpl.get("id", "")
         p.setdefault("failed_emails", [])
-        options["campaign_name"] = camp_name
-        saved = next((c for c in self.store.data["campaigns"]
-                      if c["name"] == camp_name), None)
-        # Stable campaign identity for attribution + A/B (v1.6 M2):
-        # saved id, else an id persisted in progress so an unsaved
-        # campaign keeps its identity across resumes.
-        campaign_id = (saved.get("id", "") if saved else
-                       p.get("campaign_id") or new_id("c"))
         p["campaign_id"] = campaign_id
-        options["campaign_id"] = campaign_id
-        try:
-            options["attachments"] = prepare_attachments(
-                options.get("attachments") or [])
-        except Exception as e:
-            return self._send_problem(
-                f"Attachment problem: {e} Nothing was sent.", auto)
         if scheduled_campaign is not None:
             # Cleared only now: validation passed, worker starting.
             scheduled_campaign["schedule_at"] = ""
@@ -5247,6 +5424,7 @@ class App(tk.Tk if tk is not None else object):
         resume_emails = resume_emails or set()
         sendable, n_black, n_invalid = self._sendable_contacts(lst)
         capped_out = False
+        build_aborted = False  # v1.7 M1: local build error aborts
         idx = 0
         last_send_per_server = {}
         last_send_per_domain = {}
@@ -5313,9 +5491,19 @@ class App(tk.Tk if tk is not None else object):
                         self._sleep_interruptible(wait)
                         if self.send_state["stop"]:
                             break
+                # Recipients in this message, de-duplicated: the To
+                # plus CC/BCC (v1.7 H2 — the cap is per recipient,
+                # so a server must fit the whole message).
+                _all_recipients = {email.lower()}
+                for _addr in list(options.get("cc") or []) + list(
+                        options.get("bcc") or []):
+                    _all_recipients.add(str(_addr).strip().lower())
+                recipients_per_message = len(_all_recipients)
                 ok = False; err = ""; attempts = 0; server = None
                 exc = None
+                refused = {}
                 stopped = False
+                build_aborted = False
                 pre_send_failures = 0
                 tried = set()
                 while True:
@@ -5327,7 +5515,7 @@ class App(tk.Tk if tk is not None else object):
                         if not cand.get("active", True):
                             continue
                         left = self.store.remaining(cand)
-                        if left is None or left > 0:
+                        if left is None or left >= recipients_per_message:
                             server = cand; break
                     if server is None:
                         break
@@ -5342,7 +5530,7 @@ class App(tk.Tk if tk is not None else object):
                             if self.send_state["stop"]:
                                 stopped = True  # H2: explicit state
                                 break
-                    ok, err, attempts, exc = send_with_retry_ex(
+                    ok, err, attempts, exc, refused = send_with_retry_ex(
                         server, contact, eff_tpl, conns,
                         stop_check=lambda: self.send_state["stop"],
                         reply_to=reply_to,
@@ -5350,6 +5538,19 @@ class App(tk.Tk if tk is not None else object):
                         attachments=options.get("attachments") or [],
                         cc=options.get("cc") or [],
                         bcc=options.get("bcc") or [])
+                    if isinstance(exc, LocalBuildError):
+                        # The message itself is broken (bad From,
+                        # missing attachment): abort the campaign,
+                        # never fail contacts one by one (v1.7 M1).
+                        build_aborted = True
+                        self.after(0, lambda e=err: self._say(
+                            f"Campaign stopped: the message could not "
+                            f"be built ({e}). No contact was marked "
+                            "failed; fix the template/attachments and "
+                            "resume."))
+                        self._log(None, email, "", "paused-local-error",
+                                  err, **self._log_meta(options, tpl, variant))
+                        break
                     if ok:
                         server_failures[server["id"]] = 0
                         record_server_health(server, True, "")
@@ -5357,7 +5558,16 @@ class App(tk.Tk if tk is not None else object):
                     # Health records recipient-level failures too
                     # (v1.6 M4), not only server-level ones.
                     record_server_health(server, False, err)
-                    if exc is not None and is_pre_send_error(exc):
+                    # H1 auto-pause counts pre-send failures
+                    # that are non-transient (auth, refused, DNS)
+                    # or failed in the connect phase (timeout,
+                    # refused, SSL): nothing was accepted. A
+                    # transient send-phase greeting (421) does NOT
+                    # count, so the 3-strike breaker can trip
+                    # (v1.7 M1).
+                    if exc is not None and is_pre_send_error(exc) \
+                            and (isinstance(exc, ConnectPhaseError)
+                                 or not _is_transient_error(exc)):
                         pre_send_failures += 1
                     if exc is not None and is_server_level_error(exc):
                         n = server_failures.get(server["id"], 0) + 1
@@ -5377,6 +5587,8 @@ class App(tk.Tk if tk is not None else object):
                                 "resume."))
                         if is_pre_send_error(exc) and len(tried) < len(servers):
                             continue  # nothing accepted: try next server
+                    break
+                if build_aborted:
                     break
                 if stopped or (not ok and self.send_state["stop"]):
                     # H2: Stop never fabricates a failure.
@@ -5400,27 +5612,38 @@ class App(tk.Tk if tk is not None else object):
                               err, **self._log_meta(options, tpl, variant))
                     break
                 if server is None and not ok and not tried:
-                    self.after(0, lambda: self._say(
-                        "No usable server: all are capped, disabled or "
-                        "failing. Campaign auto-paused - progress saved; "
-                        "resume after fixing/adding a server or tomorrow."))
+                    self.after(0, lambda r=recipients_per_message: self._say(
+                        f"No usable server: all are capped, disabled or "
+                        f"failing, or no server has room for a whole "
+                        f"message ({r} recipient(s) counting CC/BCC). "
+                        "Campaign auto-paused - progress saved; resume "
+                        "after fixing/adding a server or tomorrow."))
                     capped_out = True
                     self._log(None, email, "", "paused-all-capped",
-                              "All SMTP servers capped, disabled or failing",
+                              "All SMTP servers capped, disabled or failing, "
+                              "or none fits a whole message incl. CC/BCC",
                               **self._log_meta(options, tpl, variant))
                     break
                 if ok:
                     last_send_per_server[server["id"]] = time.time()
                     last_send_per_domain[email.rsplit("@", 1)[-1].lower()] = time.time()
+                    accepted = recipients_per_message - len(refused or {})
+                    refused_note = ""
+                    if refused:
+                        refused_note = ("Refused by the server (not "
+                                        "counted toward the cap): "
+                                        + ", ".join(
+                                            f"{a} ({v[0]})"
+                                            for a, v in refused.items()
+                                            if isinstance(v, (tuple, list))
+                                            and v))
                     sent += 1
                     sent_since_batch += 1
                     self._mark_progress_sent(camp_name, email)
                     self._log(server, email,
                               personalise(eff_tpl.get("subject", ""), contact),
-                              "sent", "",
-                              recipient_count=1 + len(
-                                  options.get("cc") or []) + len(
-                                  options.get("bcc") or []),
+                              "sent", refused_note,
+                              recipient_count=max(1, accepted),
                               **self._log_meta(options, tpl, variant))
                     self.after(0, lambda e=email, s=server: self._say(
                         f"Sent -> {e}  via {s.get('name','')}"))
@@ -5441,8 +5664,15 @@ class App(tk.Tk if tk is not None else object):
                     self._log(server, email, eff_tpl.get("subject", ""),
                               "failed", err,
                               **self._log_meta(options, tpl, variant))
-                    if options.get("auto_suppress") and exc is not None \
-                            and _smtp_code(exc) in (550, 551, 553):
+                    _refused_code = None
+                    _entry = refused_for(email, refused)
+                    if _entry is not None and isinstance(
+                            _entry, (tuple, list)) and _entry:
+                        _refused_code = _entry[0]
+                    if options.get("auto_suppress") and (
+                            _refused_code in (550, 551, 553)
+                            or (exc is not None
+                                and _smtp_code(exc) in (550, 551, 553))):
                         self._pending_suppress.append(email.lower())
                     retry_note = f" (after {attempts} attempts)" if attempts > 1 else ""
                     self.after(0, lambda e=email, err=err, rn=retry_note:
@@ -5465,6 +5695,7 @@ class App(tk.Tk if tk is not None else object):
                 _close_conn(conn)
             conns.clear()
             completed = (not self.send_state["stop"] and not capped_out
+                         and not build_aborted
                          and done >= total and failed == 0)
             if completed:
                 self._clear_progress(camp_name)

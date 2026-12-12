@@ -389,7 +389,7 @@ class TestCircuitBreaker(TempStoreCase):
         orig = mf.smtp_connect
         mf.smtp_connect = lambda server: (_ for _ in ()).throw(err)
         try:
-            ok, _e, attempts, exc = mf.send_with_retry_ex(
+            ok, _e, attempts, exc, _refused = mf.send_with_retry_ex(
                 dict(id="s", host="h", username="me@example.com",
                      from_email="me@example.com"),
                 dict(email="you@example.com"),
@@ -924,8 +924,8 @@ class TestBundleB(TempStoreCase):
         self.assertEqual(data["campaigns"][0]["list"], "news (2)")
         self.assertEqual(data["campaigns"][0]["template"], "tpl (2)")
         keys = list(data["campaign_progress"])
-        self.assertEqual(keys, [mf.progress_key("C", "news (2)",
-                                               "tpl (2)")])
+        # v1.7 H3: progress with a stored campaign id is keyed by it.
+        self.assertEqual(keys, ["id:c1"])
 
     def test_m10_archive_corrupt_dedupe_and_atomic_backup(self):
         adir = os.path.join(self.tmp.name, "backups")
@@ -1160,6 +1160,167 @@ class TestBundleC(TempStoreCase):
             mf.smtp_connect = orig
         self.assertEqual(sent[0]["Cc"], "cc@example.com")
         self.assertEqual(app.store.sent_today(server), 3)
+
+
+class TestBundleA17(TempStoreCase):
+    """v1.7 A: partial refusal (H1), whole-message cap fit (H2),
+    progress keyed by campaign id (H3), phase classification (M1),
+    validation before mutation (M2)."""
+
+    def run_worker(self, app, contacts, servers, options=None):
+        app._send_worker(
+            dict(name="L", contacts=contacts),
+            dict(name="T", subject="Hi", body="B", format="Plain text"),
+            0, servers, camp_name="k", options=options or {})
+
+    def test_h1_to_refused_is_failed_not_sent_and_suppressed(self):
+        app = make_worker_app()
+        class FakeConn:
+            def send_message(self, msg):
+                return {"x@example.com": (550, b"no such user")}
+            def quit(self): pass
+            def close(self): pass
+        orig = mf.smtp_connect
+        mf.smtp_connect = lambda server: FakeConn()
+        server = srv_dict("a", "h1")
+        try:
+            self.run_worker(app, [dict(email="x@example.com")],
+                            [server], options=dict(auto_suppress=True))
+        finally:
+            mf.smtp_connect = orig
+        statuses = [r["status"] for r in app.store.data["log"]]
+        self.assertEqual(statuses, ["failed"])
+        self.assertEqual(app.store.sent_today(server), 0)
+        self.assertIn("x@example.com",
+                      app.store.data["campaign_progress"]["k"]["failed_emails"])
+        self.assertIn("x@example.com", app._pending_suppress)
+
+    def test_h1_cc_refused_counts_only_accepted(self):
+        app = make_worker_app()
+        class FakeConn:
+            def send_message(self, msg):
+                return {"cc@example.com": (550, b"no such user")}
+            def quit(self): pass
+            def close(self): pass
+        orig = mf.smtp_connect
+        mf.smtp_connect = lambda server: FakeConn()
+        server = srv_dict("a", "h1")
+        try:
+            self.run_worker(app, [dict(email="x@example.com")],
+                            [server], options=dict(
+                                cc=["cc@example.com"],
+                                bcc=["bcc@example.com"]))
+        finally:
+            mf.smtp_connect = orig
+        row = app.store.data["log"][0]
+        self.assertEqual(row["status"], "sent")
+        self.assertIn("cc@example.com", row["error"])
+        self.assertEqual(app.store.sent_today(server), 2)  # To + BCC
+
+    def test_h2_message_needing_more_than_remaining_pauses(self):
+        app = make_worker_app()
+        sent = []
+        class FakeConn:
+            def send_message(self, msg): sent.append(msg)
+            def quit(self): pass
+            def close(self): pass
+        orig = mf.smtp_connect
+        mf.smtp_connect = lambda server: FakeConn()
+        server = srv_dict("a", "h1", daily_limit=2)
+        try:
+            self.run_worker(app, [dict(email="x@example.com")],
+                            [server], options=dict(
+                                cc=["cc@example.com"],
+                                bcc=["bcc@example.com"]))
+        finally:
+            mf.smtp_connect = orig
+        self.assertEqual(sent, [])  # 3 recipients, only 2 left
+        self.assertIn("paused-all-capped",
+                      [r["status"] for r in app.store.data["log"]])
+
+    def test_m1_connect_timeout_auto_pauses_not_failed(self):
+        app = make_worker_app()
+        orig = mf.smtp_connect
+        mf.smtp_connect = lambda server: (_ for _ in ()).throw(
+            TimeoutError("timed out"))
+        servers = [srv_dict("a", "h1"), srv_dict("b", "h2")]
+        try:
+            self.run_worker(app, [dict(email="x@example.com")], servers)
+        finally:
+            mf.smtp_connect = orig
+        statuses = [r["status"] for r in app.store.data["log"]]
+        self.assertIn("paused-server-failing", statuses)
+        self.assertNotIn("failed", statuses)
+
+    def test_m1_local_build_error_aborts_without_failing(self):
+        app = make_worker_app()
+        orig = mf.smtp_connect
+        class FakeConn:
+            def quit(self): pass
+            def close(self): pass
+        mf.smtp_connect = lambda server: FakeConn()
+        # No From address and no username: build_message raises.
+        server = dict(id="a", name="a", host="h", username="",
+                      from_email="", daily_limit=100, active=True)
+        try:
+            self.run_worker(app, [dict(email="x@example.com"),
+                                  dict(email="y@example.com")], [server])
+        finally:
+            mf.smtp_connect = orig
+        statuses = [r["status"] for r in app.store.data["log"]]
+        self.assertIn("paused-local-error", statuses)
+        self.assertNotIn("failed", statuses)
+
+    def test_h3_progress_rekeyed_by_campaign_id(self):
+        data, err = mf.validate_data({
+            "campaigns": [{"id": "c1", "name": "C", "list": "L",
+                           "template": "T"}],
+            "campaign_progress": {"c|l|t": dict(
+                sent_emails=["x@example.com"], failed_emails=[],
+                name="C", list="L", template="T", campaign_id="c1")}})
+        self.assertEqual(err, "")
+        self.assertEqual(list(data["campaign_progress"]), ["id:c1"])
+        self.assertEqual(
+            data["campaign_progress"]["id:c1"]["sent_emails"],
+            ["x@example.com"])
+        self.assertEqual(mf.progress_key_for("c1", "Renamed", "L", "T"),
+                         "id:c1")
+        self.assertEqual(mf.progress_key_for("", "C", "L", "T"),
+                         mf.progress_key("C", "L", "T"))
+
+    def test_m2_attachment_failure_keeps_progress(self):
+        app = make_worker_app()
+        app.send_state = dict(running=False, paused=False, stop=False)
+        app._schedule_notice = ""
+        app.store.data["campaign_progress"]["id:c1"] = dict(
+            sent_emails=["x@example.com"], failed_emails=[],
+            list="L", template="T", campaign_id="c1")
+        app.store.data["campaigns"] = [dict(
+            id="c1", name="C", list="L", template="T")]
+        class Var:
+            def __init__(self, v=""): self.v = v
+            def get(self): return self.v
+            def set(self, v): self.v = v
+            def insert(self, i, v): self.v = v
+            def delete(self, a, b): self.v = ""
+        app.camp_name = Var("C"); app.camp_reply = Var("")
+        app._campaign_inputs = lambda: (
+            dict(name="L", contacts=[dict(email="x@example.com")]),
+            dict(name="T", subject="Hi", body="B"), 0)
+        app.store.data["servers"] = [srv_dict("a", "h1")]
+        app._campaign_numbers = lambda quiet=False: (0, 0, 0.0)
+        app._campaign_options = lambda quiet=False: dict(
+            footer="", domain_delay=0, cc=[], bcc=[], dry_run=False,
+            auto_suppress=False, subject_b="", ab_enabled=False,
+            attachments=[os.path.join(self.tmp.name, "missing.bin")],
+            schedule_at="", window_start="", window_end="",
+            auto_resume=False)
+        app._preflight = lambda quiet=False: []
+        app._update_button_states = lambda: None
+        ok = app._start_send(auto=True)
+        self.assertFalse(ok)
+        prog = app.store.data["campaign_progress"]["id:c1"]
+        self.assertEqual(prog["sent_emails"], ["x@example.com"])
 
 
 if __name__ == "__main__":
