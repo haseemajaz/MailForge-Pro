@@ -1864,8 +1864,12 @@ def import_workspace(zip_path, dest_base=None):
                     _full = os.path.join(_root, _f)
                     _rel = os.path.relpath(_full, staging).replace(
                         os.sep, "/")
-                    staged_files[(_rel.rsplit("/", 1)[-2]
-                                  if "/" in _rel else "", _f)] = _rel
+                    # Keyed by the attachment's parent folder
+                    # name (the sha256 dir), matching the lookup
+                    # below which uses basename(dirname(path)).
+                    staged_files[(_rel.split("/")[-2]
+                                  if _rel.count("/") >= 2 else "",
+                                  _f)] = _rel
             for camp in data.get("campaigns", []):
                 rewritten = []
                 for path in camp.get("attachments", []) or []:

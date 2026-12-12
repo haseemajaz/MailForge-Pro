@@ -55,7 +55,11 @@ def release_files(root=ROOT):
     files += sorted(
         f for f in os.listdir(root)
         if f.startswith("CHANGELOG-") and f.endswith(".txt"))
-    files.append(os.path.join("docs", "social-preview.png"))
+    # Forward slashes, not os.path.join: ZIP archive names must
+    # use "/" (zipfile._sanitize_filename rewrites os.sep to "/"
+    # on Windows, so a backslash here would make build and check
+    # disagree — the v1.7 Windows CI failure).
+    files.append("docs/social-preview.png")
     missing = [f for f in files
                if not os.path.isfile(os.path.join(root, f))]
     if missing:
@@ -84,7 +88,11 @@ def build_zip(root=ROOT, out_dir=None):
     with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED,
                          compresslevel=9) as zf:
         for name in files:
-            arcname = f"{folder}/{name}"
+            # Archive names use "/" even on Windows (see
+            # release_files): normalise defensively so a future
+            # os.path.join in the file list cannot reintroduce a
+            # backslash that zipfile would silently rewrite.
+            arcname = f"{folder}/{name.replace(os.sep, '/')}"
             info = zipfile.ZipInfo(arcname, date_time=FIXED_DATE)
             info.compress_type = zipfile.ZIP_DEFLATED
             # Fixed permissions: readable files, no exec bits.
@@ -111,7 +119,8 @@ def check_zip(zip_path, root=ROOT):
     version = app_version(root)
     expected_files = release_files(root)
     folder = folder_name(version)
-    expected_names = [f"{folder}/{f}" for f in expected_files]
+    expected_names = [f"{folder}/{f.replace(os.sep, '/')}"
+                      for f in expected_files]
     with zipfile.ZipFile(zip_path) as zf:
         names = zf.namelist()
         if names != expected_names:
