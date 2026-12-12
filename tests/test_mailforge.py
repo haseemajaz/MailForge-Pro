@@ -1609,8 +1609,12 @@ class TestBundleD17(TempStoreCase):
         with self.assertRaises(SystemExit):
             pkg.check_zip(bad)
         # CLI end-to-end (also exercises SHA256SUMS.txt).
+        # sys.executable, not "python3": the Windows runners have
+        # no python3 binary (v1.7 CI: all 4 Windows legs failed
+        # on this line while Ubuntu/macOS passed).
+        import sys as _sys
         res = subprocess.run(
-            ["python3", script, "--out-dir", out1],
+            [_sys.executable, script, "--out-dir", out1],
             capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn(sha1, res.stdout)
