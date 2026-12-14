@@ -85,6 +85,18 @@ app._mark_progress_sent("camp1", "a@example.com")
 assert "a@example.com" in (app._progress("camp1") or {}).get(
     "sent_emails", []), "re-mark after store swap did not append"
 
+# v1.9 H1: a stale auto-resume for a campaign that is not in the
+# (swapped) store must be dropped on the next schedule tick —
+# never fall through to auto-sending whatever is in the form.
+app._auto_resume_campaign = "Ghost"
+app._auto_resume_retry_after = 0
+app._schedule_check()
+app.update()
+assert app._auto_resume_campaign == "", \
+    "stale auto-resume survived store swap"
+assert not app.send_state.get("running"), \
+    "stale auto-resume started a send"
+
 app.destroy()
 print("GUI smoke OK: 9 tabs cycled, theme toggled, dialogs opened, "
       "sort stable, trees populated, store swap clears progress cache")

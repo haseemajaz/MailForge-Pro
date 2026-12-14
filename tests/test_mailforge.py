@@ -1696,16 +1696,89 @@ class TestBundleA18(TempStoreCase):
         app._progress_sets = {}
         app._schedule_declined = {("c1", "2026-12-14 10:00")}
         app._schedule_retry_after = {("c1", "2026-12-14 10:00"): 9999999999}
+        # v1.9 H1: every piece of store-keyed App state, not just
+        # the progress cache — an armed auto-resume left behind
+        # after a restore/import can auto-send the wrong campaign.
+        app._auto_resume_campaign = "X"
+        app._auto_resume_retry_after = 9999999999
+        app._pending_suppress = ["bounce@example.com"]
+        app._loaded_campaign_id = "c9"
         app._mark_progress_sent("camp1", "a@example.com")
         self.assertIn(("camp1", "sent_emails"), app._progress_sets)
         app._reset_store()
         self.assertEqual(app._progress_sets, {})
         self.assertEqual(app._schedule_declined, set())
         self.assertEqual(app._schedule_retry_after, {})
+        self.assertEqual(app._auto_resume_campaign, "")
+        self.assertEqual(app._auto_resume_retry_after, 0)
+        self.assertEqual(app._pending_suppress, [])
+        self.assertEqual(app._loaded_campaign_id, "")
         # A re-mark after the reset appends again (no stale skip).
         app._mark_progress_sent("camp1", "a@example.com")
         prog = app.store.data["campaign_progress"]["camp1"]
         self.assertEqual(prog["sent_emails"], ["a@example.com"])
+
+
+class TestBundleA19(TempStoreCase):
+    """v1.9 Bundle A: _reset_store() must clear ALL store-keyed
+    App state (H1), and an auto-resume for a campaign that no
+    longer exists in the store must never start a send."""
+
+    def _bare_app(self, campaigns, pending):
+        app = mf.App.__new__(mf.App)
+        app.store = mf.Store()
+        app.store.data["servers"] = [dict(
+            id="s1", name="S", host="smtp.example.com", port=587,
+            username="a@example.com", from_email="a@example.com",
+            provider="Gmail (free)", daily_limit=500, active=True)]
+        app.store.data["campaigns"] = campaigns
+        app.send_state = dict(running=False, paused=False, stop=False)
+        app._aux_running = lambda: False
+        app.after = lambda ms, fn=None: None
+        app._auto_resume_campaign = pending
+        app._auto_resume_retry_after = 0
+        # Set explicitly: getattr() on a bare App.__new__ (no tk
+        # root) recurses through tkinter's __getattr__ for missing
+        # attributes, and _schedule_check swallows that silently.
+        app._form_snapshot = None
+        app._schedule_notice = ""
+        app._schedule_declined = set()
+        app._schedule_retry_after = {}
+
+        class _Var:
+            def __init__(self, value=""):
+                self._v = value
+            def get(self):
+                return self._v
+            def set(self, value):
+                self._v = value
+        app.camp_saved = _Var()
+        app._loaded = []
+        app._started = []
+        app._load_campaign = lambda: app._loaded.append(
+            app.camp_saved.get())
+        app._start_send = lambda auto=False, **kw: app._started.append(
+            app.camp_saved.get()) or True
+        return app
+
+    def test_auto_resume_missing_campaign_clears_pending_never_sends(self):
+        # Campaign X capped out, then a restore/import swapped in a
+        # store that does not contain X: the stale resume must be
+        # cleared, not fall through to sending the loaded form.
+        app = self._bare_app([], "X")
+        app._schedule_check()
+        self.assertEqual(app._auto_resume_campaign, "")
+        self.assertEqual(app._loaded, [])
+        self.assertEqual(app._started, [])
+        self.assertIn("X", app._schedule_notice)
+
+    def test_auto_resume_existing_campaign_still_resumes(self):
+        app = self._bare_app(
+            [dict(id="c1", name="X", schedule_at="")], "X")
+        app._schedule_check()
+        self.assertEqual(app._loaded, ["X"])
+        self.assertEqual(app._started, ["X"])
+        self.assertEqual(app._auto_resume_campaign, "")
 
 
 class TestBundleB18(TempStoreCase):
@@ -1816,7 +1889,11 @@ class TestBundleC18(TempStoreCase):
         app.store.data["servers"] = [dict(
             id="s1", name="S", host="h", username="u",
             from_email="u@h", provider="", daily_limit=10, active=True)]
-        app.store.data["campaigns"] = []
+        # v1.9 H1: the pending campaign must exist in the store —
+        # a missing campaign is dropped by the existence check,
+        # so this deferral scenario needs a real campaign present.
+        app.store.data["campaigns"] = [dict(
+            id="c1", name="Camp", schedule_at="")]
         app.send_state = dict(running=False, paused=False, stop=False)
         app._aux_running = lambda: False
         app.after = lambda ms, fn=None: None

@@ -3265,7 +3265,25 @@ class App(tk.Tk if tk is not None else object):
                             # branch (v1.7 M4) — an auto-resume must
                             # not clobber unsaved edits either; defer
                             # it 5 minutes and say so.
-                            if self._form_dirty():
+                            # v1.9 H1 (defence in depth): the named
+                            # campaign must still exist in the store.
+                            # A restore/import can leave a stale armed
+                            # resume behind, and _load_campaign leaves
+                            # the form as-is when the name is missing —
+                            # without this check _start_send would
+                            # auto-send whatever is loaded instead.
+                            if not any(c.get("name") == pending
+                                      for c in self.store.data.get(
+                                          "campaigns", [])):
+                                self._auto_resume_campaign = ""
+                                self._auto_resume_retry_after = 0
+                                self._set_schedule_notice(
+                                    f"Auto-resume for '{pending}' was "
+                                    "dropped: that campaign is no "
+                                    "longer in the data (restored or "
+                                    "imported workspace) — nothing "
+                                    "was sent.")
+                            elif self._form_dirty():
                                 self._set_schedule_notice(
                                     "Auto-resume deferred: campaign "
                                     f"'{pending}' has capacity again, "
@@ -3847,14 +3865,24 @@ class App(tk.Tk if tk is not None else object):
 
     def _reset_store(self):
         """Replace the whole data store and drop every App-level
-        cache keyed on the old store (v1.8 H2): the progress sets,
-        and the schedule-decline/retry state. A stale progress
-        cache after a restore/import silently under-records resume
-        state and re-mails people already sent to."""
+        cache keyed on the old store (v1.8 H2, completed v1.9 H1):
+        the progress sets, the schedule-decline/retry state, and
+        the armed auto-resume, pending suppressions and loaded
+        campaign id. A stale auto-resume after a restore/import
+        can auto-send the wrong campaign (the restored store may
+        not contain it, so _load_campaign leaves the form as-is
+        and _start_send mails whatever is loaded); a stale
+        _pending_suppress would suppress addresses that never
+        bounced in the restored workspace, and a stale loaded id
+        could make a save overwrite a campaign in the new store."""
         self.store = Store()
         self._progress_sets = {}
         self._schedule_declined = set()
         self._schedule_retry_after = {}
+        self._auto_resume_campaign = ""
+        self._auto_resume_retry_after = 0
+        self._pending_suppress = []
+        self._loaded_campaign_id = ""
 
     def _restore_data(self):
         if not self._guard_not_sending("restore a backup"):
