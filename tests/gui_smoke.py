@@ -75,6 +75,16 @@ assert app.srv_tree.get_children(), "server tree empty after adding one"
 assert app.contact_tree.get_children(), "contact tree empty after adding one"
 assert app.tpl_tree.get_children(), "template tree empty after adding one"
 
+# v1.8 H2: swapping the store (restore/import) must clear the
+# progress cache, or a re-send silently under-records progress.
+app._mark_progress_sent("camp1", "a@example.com")
+assert app._progress_sets, "progress cache empty after marking"
+app._reset_store()
+assert not app._progress_sets, "stale progress cache survived store swap"
+app._mark_progress_sent("camp1", "a@example.com")
+assert "a@example.com" in (app._progress("camp1") or {}).get(
+    "sent_emails", []), "re-mark after store swap did not append"
+
 app.destroy()
 print("GUI smoke OK: 9 tabs cycled, theme toggled, dialogs opened, "
-      "sort stable, trees populated")
+      "sort stable, trees populated, store swap clears progress cache")

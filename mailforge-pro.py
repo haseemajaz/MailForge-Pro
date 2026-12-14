@@ -777,6 +777,15 @@ def acquire_single_instance(lock_path=None):
         return None
     return handle
 
+def _log_row_recipients(row):
+    """Recipients a log row accounts for (v1.8 M5): rows since v1.7
+    store recipient_count; older rows count 1 (one message)."""
+    try:
+        return max(1, int(row.get("recipient_count") or 1))
+    except (TypeError, ValueError):
+        return 1
+
+
 class Store:
     def __init__(self):
         self.data = empty_data()
@@ -924,15 +933,17 @@ class Store:
         ck = (today, key)
         if ck in self._today_cache:
             self._today_cache[ck] = int(self._today_cache[ck]) + count
-    def sent_today(self, server):
+    def sent_today(self, server, today=None):
         # server may be a dict (new callers) or an id string (legacy).
+        # today is injectable (v1.8 H1) so capacity helpers and their
+        # tests can pin a date instead of assuming "today".
         if isinstance(server, dict):
             server_id = server.get("id")
             key = self._counter_key(server)
         else:
             server_id = server
             key = str(server)
-        today = date.today().isoformat()
+        today = (today or date.today()).isoformat()
         # Group 2: cache the (expensive) log scan per server per day.
         # The cache is filled on first use, bumped by record_sent(),
         # and cleared on load(). Clearing the log does not clear the
@@ -941,7 +952,9 @@ class Store:
         if ck in self._today_cache:
             return int(self._today_cache[ck])
         counted = int(self.data.get("daily_counts", {}).get(today, {}).get(key, 0))
-        log_count = sum(1 for r in self.data["log"]
+        # v1.8 M5: the log fallback counts RECIPIENTS (as record_sent
+        # does), not rows — a CC/BCC message is more than one send.
+        log_count = sum(_log_row_recipients(r) for r in self.data["log"]
                         if r.get("server_id") == server_id
                         and r.get("status") == "sent"
                         and str(r.get("time", "")).startswith(today))
@@ -950,11 +963,11 @@ class Store:
         value = max(counted, log_count)
         self._today_cache[ck] = value
         return value
-    def remaining(self, server):
+    def remaining(self, server, today=None):
         # Monthly cap binds even when there is no daily cap, and an
         # unreadable/zero cap blocks rather than uncapping (T8, A).
         left = None
-        cap = effective_daily_limit(server)
+        cap = effective_daily_limit(server, today=today)
         if cap is not None and cap != "":
             try:
                 cap = int(cap)
@@ -962,7 +975,7 @@ class Store:
                 return 0
             if cap <= 0:
                 return 0
-            left = max(0, cap - self.sent_today(server))
+            left = max(0, cap - self.sent_today(server, today=today))
         monthly = server.get("monthly_limit")
         if monthly is None and "smtp2go" in str(
                 server.get("provider", "")).lower():
@@ -974,13 +987,28 @@ class Store:
                 return 0
             if monthly <= 0:
                 return 0
-            month_left = max(0, monthly - self.sent_this_month(server))
+            month_left = max(0, monthly - self.sent_this_month(
+                server, today=today))
             left = month_left if left is None else min(left, month_left)
         return left
-    def sent_this_month(self, server):
-        key = self._counter_key(server) if isinstance(server, dict) else str(server)
-        return int(self.data.get("monthly_counts", {})
-                   .get(date.today().isoformat()[:7], {}).get(key, 0))
+    def sent_this_month(self, server, today=None):
+        # v1.8 M5: like sent_today, fall back to the log (counting
+        # recipients) when monthly_counts has nothing — pre-v1.6
+        # monthly use used to read as zero.
+        if isinstance(server, dict):
+            server_id = server.get("id")
+            key = self._counter_key(server)
+        else:
+            server_id = server
+            key = str(server)
+        month = (today or date.today()).isoformat()[:7]
+        counted = int(self.data.get("monthly_counts", {})
+                      .get(month, {}).get(key, 0))
+        log_count = sum(_log_row_recipients(r) for r in self.data["log"]
+                        if r.get("server_id") == server_id
+                        and r.get("status") == "sent"
+                        and str(r.get("time", "")).startswith(month))
+        return max(counted, log_count)
     def migrate_counter_key(self, old_server, new_server):
         """Carry today/month counts across a host/username edit so
         editing a server cannot reset its cap (T7)."""
@@ -1326,11 +1354,13 @@ def domain_aligns(host, domain):
                              or host.endswith("." + domain))
 
 
-def effective_capacity_summary(servers, store):
+def effective_capacity_summary(servers, store, today=None):
     """One effective-capacity helper (v1.7 M9): warm-up-aware
     caps, deduplicated counters, disabled and uncapped servers
     listed as exclusions instead of folded in silently.
-    Returns (total_cap, total_left, excluded_labels)."""
+    Returns (total_cap, total_left, excluded_labels).
+    today is injectable (v1.8 H1): without it the warm-up ramp
+    is evaluated against the real current date."""
     seen, total_cap, total_left = set(), 0, 0
     excluded = []
     for srv in servers or []:
@@ -1342,12 +1372,12 @@ def effective_capacity_summary(servers, store):
         if key in seen:
             continue
         seen.add(key)
-        cap = effective_daily_limit(srv)
+        cap = effective_daily_limit(srv, today=today)
         if cap is None:
             excluded.append(f"{name} (no fixed cap)")
             continue
         total_cap += int(cap)
-        left = store.remaining(srv)
+        left = store.remaining(srv, today=today)
         total_left += int(left or 0)
     return total_cap, total_left, excluded
 
@@ -3739,6 +3769,17 @@ class App(tk.Tk if tk is not None else object):
         except Exception as e:
             messagebox.showerror(APP_NAME, f"Backup failed:\n{e}")
 
+    def _reset_store(self):
+        """Replace the whole data store and drop every App-level
+        cache keyed on the old store (v1.8 H2): the progress sets,
+        and the schedule-decline/retry state. A stale progress
+        cache after a restore/import silently under-records resume
+        state and re-mails people already sent to."""
+        self.store = Store()
+        self._progress_sets = {}
+        self._schedule_declined = set()
+        self._schedule_retry_after = {}
+
     def _restore_data(self):
         if not self._guard_not_sending("restore a backup"):
             return
@@ -3774,7 +3815,7 @@ class App(tk.Tk if tk is not None else object):
                           allow_nan=False)
                 f.flush(); os.fsync(f.fileno())
             os.replace(_tmp, DATA_FILE)  # atomic: never half-restored
-            self.store = Store()
+            self._reset_store()  # v1.8 H2: drop the stale progress cache
             self._apply_theme()
             self.refresh_all()
             messagebox.showinfo(
@@ -3822,7 +3863,7 @@ class App(tk.Tk if tk is not None else object):
             if os.path.exists(DATA_FILE):
                 atomic_copy(DATA_FILE, safety)
             atomic_copy(path, DATA_FILE)
-            self.store = Store()
+            self._reset_store()  # v1.8 H2: drop the stale progress cache
             self._apply_theme(); self.refresh_all()
             messagebox.showinfo(
                 APP_NAME, f"Backup restored. Safety copy: {safety}")
@@ -6703,7 +6744,7 @@ class App(tk.Tk if tk is not None else object):
                           allow_nan=False)
                 f.flush(); os.fsync(f.fileno())
             os.replace(tmp, DATA_FILE)
-            self.store = Store()
+            self._reset_store()  # v1.8 H2: drop the stale progress cache
             self._apply_theme(); self.refresh_all()
             messagebox.showinfo(
                 APP_NAME, f"Workspace imported ({count} attachment "

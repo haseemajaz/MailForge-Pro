@@ -11,6 +11,7 @@ import os
 import smtplib
 import tempfile
 import unittest
+from datetime import date
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -1541,12 +1542,20 @@ class TestBundleC17(TempStoreCase):
                    daily_limit=50, active=False, id="o")
         uncapped = dict(name="U", host="h3", username="u3", provider="",
                         daily_limit=None, active=True, id="u")
+        # v1.8 H1: the summary takes an explicit `today` instead of
+        # assuming the test runs on 2026-12-12 (date time-bomb).
         cap, left, excluded = mf.effective_capacity_summary(
-            [warm, off, uncapped], store)
+            [warm, off, uncapped], store, today=date(2026, 12, 12))
         # Warm-up on 2026-12-12: 10 + 2*5 = 20 effective, not 100.
         self.assertEqual(cap, 20)
+        self.assertEqual(left, 20)
         self.assertIn("Off (disabled)", excluded)
         self.assertIn("U (no fixed cap)", excluded)
+        # Same start, two days later the ramp has grown by 10.
+        cap2, left2, _ex = mf.effective_capacity_summary(
+            [warm, off, uncapped], store, today=date(2026, 12, 14))
+        self.assertEqual(cap2, 30)
+        self.assertEqual(left2, 30)
 
     def test_analytics_recipients_and_date_validation(self):
         log = [
@@ -1675,6 +1684,28 @@ class TestBundleD17(TempStoreCase):
         self.assertEqual(
             app.store.data["campaign_progress"]["id:c1"]["template"],
             "New Template")
+
+
+class TestBundleA18(TempStoreCase):
+    """v1.8 Bundle A: date-injected capacity (H1), stale progress
+    cache after a store swap (H2)."""
+
+    def test_reset_store_clears_progress_cache(self):  # H2
+        app = mf.App.__new__(mf.App)
+        app.store = mf.Store()
+        app._progress_sets = {}
+        app._schedule_declined = {("c1", "2026-12-14 10:00")}
+        app._schedule_retry_after = {("c1", "2026-12-14 10:00"): 9999999999}
+        app._mark_progress_sent("camp1", "a@example.com")
+        self.assertIn(("camp1", "sent_emails"), app._progress_sets)
+        app._reset_store()
+        self.assertEqual(app._progress_sets, {})
+        self.assertEqual(app._schedule_declined, set())
+        self.assertEqual(app._schedule_retry_after, {})
+        # A re-mark after the reset appends again (no stale skip).
+        app._mark_progress_sent("camp1", "a@example.com")
+        prog = app.store.data["campaign_progress"]["camp1"]
+        self.assertEqual(prog["sent_emails"], ["a@example.com"])
 
 
 if __name__ == "__main__":
