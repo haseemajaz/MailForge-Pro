@@ -1823,6 +1823,47 @@ def export_workspace(data, zip_path, attachments_dir=None):
             pass
     return count
 
+def prune_safety_copies(base_dir=None, keep=3):
+    """Delete all but the newest `keep` safety copies (v1.8 M6):
+    mailforge_data.json.before-restore-* files and
+    attachments.before-import-* directories. Every restore/import
+    leaves one behind, and they contain full data (passwords
+    included), so they must not accumulate forever. Returns the
+    number of copies removed; failures are ignored, never fatal."""
+    base_dir = base_dir or BASE_DIR
+    removed = 0
+    try:
+        # Grouped by kind: the newest 3 data copies AND the newest
+        # 3 attachment copies are kept (a shared budget could delete
+        # a just-made data copy because 3 attachment copies are
+        # newer than it).
+        groups = {"mailforge_data.json.before-restore-": [],
+                  "attachments.before-import-": []}
+        for name in os.listdir(base_dir):
+            for prefix, entries in groups.items():
+                if name.startswith(prefix):
+                    path = os.path.join(base_dir, name)
+                    try:
+                        entries.append((os.path.getmtime(path), path))
+                    except OSError:
+                        pass
+                    break
+        for entries in groups.values():
+            entries.sort(reverse=True)
+            for _mtime, path in entries[keep:]:
+                try:
+                    if os.path.isdir(path):
+                        shutil.rmtree(path, ignore_errors=True)
+                    else:
+                        os.remove(path)
+                    removed += 1
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return removed
+
+
 def import_workspace(zip_path, dest_base=None):
     """Import a workspace zip: validates the data, refuses path
     traversal / oversized archives, extracts attachments/ under
@@ -1930,6 +1971,9 @@ def import_workspace(zip_path, dest_base=None):
                     raise
         finally:
             shutil.rmtree(staging, ignore_errors=True)
+    # v1.8 M6: an import that swapped attachments in may have left
+    # a safety copy behind — prune old ones now.
+    prune_safety_copies(dest_base)
     return data, count
 
 def parse_template_import(raw, filename=""):
@@ -3217,13 +3261,28 @@ class App(tk.Tk if tk is not None else object):
                                     or sum(c or 0 for c in caps) > 0):
                         if time.time() >= getattr(
                                 self, "_auto_resume_retry_after", 0):
-                            self.camp_saved.set(pending)
-                            self._load_campaign()
-                            if self._start_send(auto=True):
-                                self._auto_resume_campaign = ""
-                            else:
+                            # v1.8 M3: same dirty-form guard as the due
+                            # branch (v1.7 M4) — an auto-resume must
+                            # not clobber unsaved edits either; defer
+                            # it 5 minutes and say so.
+                            if self._form_dirty():
+                                self._set_schedule_notice(
+                                    "Auto-resume deferred: campaign "
+                                    f"'{pending}' has capacity again, "
+                                    "but your unsaved campaign edits "
+                                    "were kept — it will resume "
+                                    "automatically once the form is "
+                                    "saved or cleared.")
                                 self._auto_resume_retry_after = \
                                     time.time() + 300
+                            else:
+                                self.camp_saved.set(pending)
+                                self._load_campaign()
+                                if self._start_send(auto=True):
+                                    self._auto_resume_campaign = ""
+                                else:
+                                    self._auto_resume_retry_after = \
+                                        time.time() + 300
         except Exception:
             pass
         try:
@@ -3833,6 +3892,7 @@ class App(tk.Tk if tk is not None else object):
                 f.flush(); os.fsync(f.fileno())
             os.replace(_tmp, DATA_FILE)  # atomic: never half-restored
             self._reset_store()  # v1.8 H2: drop the stale progress cache
+            prune_safety_copies()  # v1.8 M6: keep only the newest 3
             self._apply_theme()
             self.refresh_all()
             messagebox.showinfo(
@@ -3881,6 +3941,7 @@ class App(tk.Tk if tk is not None else object):
                 atomic_copy(DATA_FILE, safety)
             atomic_copy(path, DATA_FILE)
             self._reset_store()  # v1.8 H2: drop the stale progress cache
+            prune_safety_copies()  # v1.8 M6: keep only the newest 3
             self._apply_theme(); self.refresh_all()
             messagebox.showinfo(
                 APP_NAME, f"Backup restored. Safety copy: {safety}")
@@ -6779,6 +6840,7 @@ class App(tk.Tk if tk is not None else object):
                 f.flush(); os.fsync(f.fileno())
             os.replace(tmp, DATA_FILE)
             self._reset_store()  # v1.8 H2: drop the stale progress cache
+            prune_safety_copies()  # v1.8 M6: keep only the newest 3
             self._apply_theme(); self.refresh_all()
             messagebox.showinfo(
                 APP_NAME, f"Workspace imported ({count} attachment "

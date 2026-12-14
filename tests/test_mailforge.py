@@ -1805,5 +1805,80 @@ class TestBundleB18(TempStoreCase):
         self.assertEqual(store.sent_this_month(srv), 4)
 
 
+class TestBundleC18(TempStoreCase):
+    """v1.8 Bundle C: auto-resume dirty-form deferral (M3),
+    safety-copy pruning (M6)."""
+
+    def test_auto_resume_defers_while_form_dirty(self):  # M3
+        import time
+        app = mf.App.__new__(mf.App)
+        app.store = mf.Store()
+        app.store.data["servers"] = [dict(
+            id="s1", name="S", host="h", username="u",
+            from_email="u@h", provider="", daily_limit=10, active=True)]
+        app.store.data["campaigns"] = []
+        app.send_state = dict(running=False, paused=False, stop=False)
+        app._aux_running = lambda: False
+        app.after = lambda ms, fn=None: None
+        notices = []
+        app._set_schedule_notice = lambda text: notices.append(text)
+        loads = []
+        app._load_campaign = lambda: loads.append(1)
+        starts = []
+        app._start_send = lambda auto=False, **kw: starts.append(1) or True
+        class Var:
+            def set(self, v): pass
+        app.camp_saved = Var()
+        app._auto_resume_campaign = "Camp"
+        app._auto_resume_retry_after = 0
+        # Dirty form: auto-resume must defer, not clobber edits.
+        app._form_dirty = lambda: True
+        app._schedule_check()
+        self.assertEqual(loads, [])
+        self.assertEqual(starts, [])
+        self.assertEqual(app._auto_resume_campaign, "Camp")
+        self.assertGreater(app._auto_resume_retry_after, time.time())
+        self.assertTrue(notices and "defer" in notices[-1].lower())
+        # Clean form: it proceeds and clears the pending resume.
+        # (The 5-minute deferral from the dirty case is reset first,
+        # as it would be after the retry interval elapses.)
+        app._auto_resume_retry_after = 0
+        app._form_dirty = lambda: False
+        app._schedule_check()
+        self.assertEqual(loads, [1])
+        self.assertEqual(starts, [1])
+        self.assertEqual(app._auto_resume_campaign, "")
+
+    def test_safety_copies_pruned_to_newest_three(self):  # M6
+        base = self.tmp.name
+        for i in range(5):
+            p = os.path.join(
+                base, f"mailforge_data.json.before-restore-2026010{i}-000000")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("x")
+            os.utime(p, (1000 + i, 1000 + i))
+            d = os.path.join(
+                base, f"attachments.before-import-2026010{i}-000000")
+            os.makedirs(d)
+            os.utime(d, (1000 + i, 1000 + i))
+        with open(os.path.join(base, "mailforge_data.json"),
+                  "w", encoding="utf-8") as f:
+            f.write("keep me")
+        pruned = mf.prune_safety_copies(base, keep=3)
+        self.assertEqual(pruned, 4)  # 2 old data + 2 old attachment copies
+        remaining = sorted(os.listdir(base))
+        self.assertIn("mailforge_data.json", remaining)
+        for i in (2, 3, 4):
+            self.assertIn(
+                f"mailforge_data.json.before-restore-2026010{i}-000000",
+                remaining)
+            self.assertIn(
+                f"attachments.before-import-2026010{i}-000000", remaining)
+        for i in (0, 1):
+            self.assertNotIn(
+                f"mailforge_data.json.before-restore-2026010{i}-000000",
+                remaining)
+
+
 if __name__ == "__main__":
     unittest.main()
