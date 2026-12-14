@@ -60,7 +60,14 @@ jobs:
           ver=$(grep -o 'APP_VERSION = "[^"]*"' mailforge-pro.py | head -1 | cut -d'"' -f2)
           mm=$(echo "$ver" | cut -d. -f1,2)
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            echo "Draft/existing release found — updating in place."
+            # v1.8 M4: never re-draft a release that is already
+            # published — a workflow re-run after publishing must
+            # be a no-op, not a silent un-publish.
+            if [ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" != "true" ]; then
+              echo "Release $GITHUB_REF_NAME is already published — leaving it published."
+              exit 0
+            fi
+            echo "Draft release found — updating in place."
             gh release upload "$GITHUB_REF_NAME" MailForge-Pro-*.zip SHA256SUMS.txt --clobber
             gh release edit "$GITHUB_REF_NAME" --draft --title "MailForge Pro $GITHUB_REF_NAME" --notes-file "CHANGELOG-v${mm}.txt"
           else

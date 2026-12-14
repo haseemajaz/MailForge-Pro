@@ -1,0 +1,105 @@
+MailForge Pro - Changelog
+Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
+==========================================================
+
+v1.8.0 (2026-12-14) - date-injected capacity, store-reset cache
+fix, dry-run/suppression fidelity, release-gate hardening
+----------------------------------------------------------------
+Implemented from the v1.8 improvement audit (A -> B -> C -> D).
+106 unit tests + ruff (bug-catching subsets) + GUI smoke with
+tab/dialog assertions (Ubuntu xvfb and Windows) in CI on
+Ubuntu/Windows/macOS x Python 3.9/3.12/3.13/3.14, now also on
+tag pushes. Data schema stays v3; v1.7 data loads unchanged.
+The feature surface is CONVERGED again after v1.8: future
+cycles only on user demand, provider-limit changes, or
+Windows-acceptance findings. This is a small integrity patch
+(roughly half the size of v1.7), not a feature cycle.
+
+A. CORRECTNESS THAT BLOCKS GREEN CI
+- H1: the one red test was a date time-bomb in the test, not a
+  product bug. effective_capacity_summary() now takes an explicit
+  today= (threaded into the warm-up ramp and the sent-today /
+  sent-this-month counts), and the test pins two dates
+  (2026-12-12 -> 20, 2026-12-14 -> 30) instead of assuming the
+  suite runs on the day the test was written. The product
+  behaviour is unchanged: a warm-up ramp genuinely grows by
+  5/day, and the dashboard still shows today's real cap.
+- H2: restoring a backup or importing a workspace replaced the
+  whole data store but left the App-level progress cache (and
+  schedule-decline/retry state) pointing at the old store, so a
+  restore-then-resend in one session silently under-recorded
+  resume progress and could re-mail people already sent to.
+  One _reset_store() helper is now used by all three
+  store-replacement sites (restore, restore backup, import
+  workspace); regression coverage in the unit tests and the
+  GUI smoke script.
+
+B. DRY-RUN & SUPPRESSION FIDELITY
+- M1: the dry-run simulation counted 1 + len(CC) + len(BCC)
+  recipients per message with no de-duplication, while the
+  worker builds a recipient SET. CC'ing yourself (or repeating
+  an address) overstated would-pause and understated
+  would-send. The simulation now builds the same deduped
+  recipient set per message as the worker; per_message reports
+  the largest deduped message in the campaign.
+- M2: a hard-bounced CC/BCC (550/551/553) was only recorded in
+  the log note and mailed again on every future campaign.
+  Refused non-To hard bounces are now queued for auto-
+  suppression too, and the log note says so.
+- M5: the daily cap fallback (used for pre-v1.6 data) counted
+  log ROWS while record_sent counts RECIPIENTS, understating
+  use whenever CC/BCC were used; the monthly cap had no log
+  fallback at all and read as zero for legacy data. Both
+  fallbacks now sum recipient_count (legacy rows without one
+  count 1). Caps are never stricter than before for current
+  data; they are only less generous for legacy data.
+
+C. SCHEDULER & DATA HYGIENE
+- M3: the auto-resume branch of the scheduler loaded the
+  capped campaign unconditionally when capacity returned, even
+  while the user was mid-edit on another campaign — the due-
+  campaign branch already had a dirty-form guard (v1.7 M4)
+  and the auto-resume branch did not. It now defers 5 minutes
+  with a schedule notice while the form is dirty.
+- M6: every restore/import left a safety copy behind
+  (mailforge_data.json.before-restore-* and
+  attachments.before-import-*), with no pruning — full data
+  copies, passwords included, accumulating in the app folder.
+  Safety copies are now pruned to the newest 3 of each kind
+  after every successful restore/import.
+- Visual: all 9 tabs re-screenshotted in light and dark at
+  900x600 — no visual drift since v1.7. (Pre-existing: the
+  Limits table and the SMTP server table scroll horizontally
+  at 900x600; their Notes/Host columns are wider than the tab.)
+
+D. RELEASE GATE & 1.8.0 CUT
+- M4: CI ran on main pushes only, so pushing a tag did NOT run
+  CI — the release workflow built the draft from an untested
+  tag. CI now also triggers on v* tags. Related: a workflow
+  re-run after the release was already published would have
+  silently re-drafted it (gh release edit --draft runs
+  unconditionally); the edit/upload now runs only when the
+  release is still a draft, and a re-run after publishing is
+  a no-op.
+- Version 1.8.0 everywhere, README + START-HERE + Windows
+  acceptance checklist updated, deterministic zip from the
+  single packaging script, tag v1.8.0, CI green on all legs.
+
+Deferred, with reasons (unchanged from the audit): IMAP bounce
+/ unsubscribe processing (the refused-dict handling plus M2
+closes the honest majority; a second protocol's credentials
+and DSN variance are not worth it without a user asking by
+name), multi-language UI (~7,500 lines of inline strings;
+extraction without a committed translation is churn), DNS
+auto-verification (the guided checklist is provider-accurate;
+a hand-rolled TXT client adds resolver variance for a check
+the provider console does better), tracking (never),
+multi-campaign queue, HTML WYSIWYG editor, update checker
+(network/privacy), CLI mode, per-campaign From override
+(already effectively covered by per-server From), ruff style
+sweep (churn).
+
+Still not verified on a real Windows PC: live SMTP send and
+the DPAPI encrypt/decrypt round-trip. Run the one-page
+checklist in WINDOWS-ACCEPTANCE.md — it remains the
+highest-value remaining item.

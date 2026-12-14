@@ -96,7 +96,7 @@ except Exception:  # headless test/CI environments without Tk
 APP_NAME = "MailForge Pro"
 APP_COPYRIGHT = "Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0."
 APP_OWNER = "Tetra Technology"
-APP_VERSION = "1.7.0"  # v1.7: send-path correctness, portability, fidelity, single-path release packaging
+APP_VERSION = "1.8.0"  # v1.8: date-injected capacity, store-reset cache fix, dry-run/suppression fidelity, release-gate hardening
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.path.join(BASE_DIR, "mailforge_data.json")
 LEGACY_DATA_FILE = os.path.join(BASE_DIR, "atlas_data.json")  # pre-rename name, migrated on load (T1)

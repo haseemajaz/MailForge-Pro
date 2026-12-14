@@ -3,6 +3,11 @@ name: CI
 on:
   push:
     branches: [main]
+    # v1.8 M4: a tag push must run CI too — the release workflow
+    # builds the draft from the tag, and a Windows-only regression
+    # introduced between the main push and the tag would otherwise
+    # ship uncaught (the v1.7 backslash bug was exactly that shape).
+    tags: ["v*"]
   pull_request:
 
 permissions:
