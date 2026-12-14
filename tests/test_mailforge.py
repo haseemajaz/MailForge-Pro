@@ -1708,5 +1708,102 @@ class TestBundleA18(TempStoreCase):
         self.assertEqual(prog["sent_emails"], ["a@example.com"])
 
 
+class TestBundleB18(TempStoreCase):
+    """v1.8 Bundle B: dry-run recipient dedup (M1), refused CC/BCC
+    auto-suppress (M2), recipient-count cap fallbacks (M5)."""
+
+    def _sim_store(self):
+        store = mf.Store.__new__(mf.Store)
+        store.data = mf.empty_data()
+        store._today_cache = {}
+        srv = dict(name="S", host="smtp.example.com", port=587,
+                   username="a@example.com", from_email="a@example.com",
+                   provider="Gmail (free)", daily_limit=1,
+                   active=True, id="s1")
+        store.data["servers"] = [srv]
+        return store, srv
+
+    def test_simulate_dedupes_cc_against_to(self):  # M1
+        store, srv = self._sim_store()
+        # CC yourself: the worker sends 1 recipient for a@'s message
+        # (To == CC), 2 for b@'s. Cap 1 fits a@ only.
+        sendable = [dict(email="a@example.com"),
+                    dict(email="b@example.com")]
+        sim = mf.simulate_campaign(
+            store, sendable, dict(cc=["A@example.com"], delay=0), [srv])
+        self.assertEqual(sim["recipients"], 3)
+        self.assertEqual(sim["would_send"], 1)
+        self.assertEqual(sim["would_pause"], 1)
+        # Everyone CC'd is the To as well: 1 recipient per message.
+        sim2 = mf.simulate_campaign(
+            store, [dict(email="a@example.com")],
+            dict(cc=["a@example.com"], delay=0), [srv])
+        self.assertEqual(sim2["per_message"], 1)
+        self.assertEqual(sim2["recipients"], 1)
+        self.assertEqual(sim2["would_send"], 1)
+
+    def test_refused_cc_hard_bounce_is_auto_suppressed(self):  # M2
+        app = mf.App.__new__(mf.App)
+        app.store = mf.Store()
+        app.send_state = dict(running=True, paused=False, stop=False)
+        app._pending_saves = 0; app._last_flush = 0
+        app._progress_sets = {}; app._pending_suppress = []
+        app.after = lambda ms, fn=None: fn() if fn else None
+        app._say = lambda text: None
+        app.refresh_all = lambda: None
+        app._refresh_servers = lambda: None
+        app._refresh_dashboard = lambda: None
+        app._offer_auto_suppress = lambda: None
+        app._maybe_auto_resume = lambda capped: None
+        class P:
+            def config(self, **kw): pass
+        app.progress = P()
+        class FakeConn:
+            def send_message(self, msg):
+                return {"cc@example.com": (550, b"no such user")}
+            def quit(self): pass
+            def close(self): pass
+        orig = mf.smtp_connect
+        mf.smtp_connect = lambda server: FakeConn()
+        srv = dict(id="s1", name="S", host="h",
+                   username="a@example.com", from_email="a@example.com",
+                   daily_limit=10, active=True)
+        try:
+            app._send_worker(
+                dict(name="L", contacts=[dict(email="to@example.com")]),
+                dict(name="T", subject="Hi", body="B",
+                     format="Plain text"),
+                0, [srv], camp_name="k",
+                options=dict(auto_suppress=True,
+                             cc=["cc@example.com"]))
+        finally:
+            mf.smtp_connect = orig
+        self.assertEqual(
+            [r["status"] for r in app.store.data["log"]], ["sent"])
+        self.assertEqual(
+            app.store.data["log"][0]["recipient_count"], 1)
+        self.assertIn("cc@example.com", app._pending_suppress)
+        self.assertNotIn("to@example.com", app._pending_suppress)
+
+    def test_cap_fallbacks_count_recipients(self):  # M5
+        store = mf.Store()
+        today = date.today().isoformat()
+        srv = dict(id="s1", host="h", username="u",
+                   from_email="u@h", provider="", daily_limit=100,
+                   active=True, name="S")
+        store.data["log"] = [
+            dict(time=today + "T10:00:00", status="sent",
+                 server_id="s1", recipient_count=3),
+            dict(time=today + "T10:01:00", status="sent",
+                 server_id="s1"),  # legacy row: counts 1
+            dict(time=today + "T10:02:00", status="failed",
+                 server_id="s1", recipient_count=9),
+            dict(time="2020-01-01T10:00:00", status="sent",
+                 server_id="s1", recipient_count=50),
+        ]
+        self.assertEqual(store.sent_today(srv), 4)
+        self.assertEqual(store.sent_this_month(srv), 4)
+
+
 if __name__ == "__main__":
     unittest.main()

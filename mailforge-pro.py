@@ -2678,7 +2678,14 @@ def simulate_campaign(store, sendable, options, servers,
                if str(c.get("email", "")).lower() not in already]
     cc = options.get("cc") or []
     bcc = options.get("bcc") or []
-    per_message = 1 + len(cc) + len(bcc)
+    # v1.8 M1: CC/BCC are deduped against each other AND against
+    # each message's To, exactly as the worker does — CC'ing
+    # yourself is 1 recipient, not 2. per_message is the worst
+    # case (To distinct from CC/BCC), used for the ETA maths;
+    # each message is fitted with its own deduped count.
+    _cc_bcc = {str(a).strip().lower()
+               for a in list(cc) + list(bcc) if str(a).strip()}
+    per_message = 1 + len(_cc_bcc)
     deduped = dedupe_servers(servers, store._counter_key)
     # Worker-style assignment, read-only: a message goes to the
     # first enabled server whose remaining cap covers the WHOLE
@@ -2688,21 +2695,31 @@ def simulate_campaign(store, sendable, options, servers,
         if srv.get("active", True):
             left[id(srv)] = store.remaining(srv)
     would_send = would_pause = 0
+    total_recipients = 0
+    _max_pm = 0
     for _c in pending:
+        _pm = len({str(_c.get("email", "")).strip().lower()} | _cc_bcc)
+        total_recipients += _pm
+        _max_pm = max(_max_pm, _pm)
         placed = False
         for srv in deduped:
             if not srv.get("active", True):
                 continue
             rem = left[id(srv)]
-            if rem is None or rem >= per_message:
+            if rem is None or rem >= _pm:
                 if rem is not None:
-                    left[id(srv)] = rem - per_message
+                    left[id(srv)] = rem - _pm
                 placed = True
                 break
         if placed:
             would_send += 1
         else:
             would_pause += 1
+    # per_message reports the largest deduped message in THIS
+    # campaign (worst case for the ETA maths); with no pending
+    # messages it stays the To-distinct worst case.
+    if pending:
+        per_message = _max_pm
     domains = {}
     for c in pending:
         d = str(c.get("email", "")).rsplit("@", 1)[-1].lower()
@@ -2751,7 +2768,7 @@ def simulate_campaign(store, sendable, options, servers,
                 already_sent=len(sendable) - len(pending),
                 would_send=would_send, would_pause=would_pause,
                 per_message=per_message,
-                recipients=len(pending) * per_message,
+                recipients=total_recipients,
                 in_window=in_send_window(window_start, window_end,
                                          now=now),
                 window_start=window_start, window_end=window_end,
@@ -6501,6 +6518,23 @@ class App(tk.Tk if tk is not None else object):
                                             for a, v in refused.items()
                                             if isinstance(v, (tuple, list))
                                             and v))
+                    # v1.8 M2: a hard-bounced CC/BCC is auto-suppressed
+                    # too — previously only the To refusal was, so a
+                    # dead CC was mailed again on every campaign.
+                    if refused and options.get("auto_suppress"):
+                        _queued = []
+                        for _addr, _entry in refused.items():
+                            if str(_addr).strip().lower() == email.lower():
+                                continue  # the To case is handled below
+                            _code = _entry[0] if isinstance(
+                                _entry, (tuple, list)) and _entry else None
+                            if _code in (550, 551, 553):
+                                _addr_l = str(_addr).strip().lower()
+                                self._pending_suppress.append(_addr_l)
+                                _queued.append(_addr_l)
+                        if _queued:
+                            refused_note += (" Hard-bounced CC/BCC "
+                                           "queued for suppression.")
                     sent += 1
                     sent_since_batch += 1
                     self._mark_progress_sent(camp_name, email)
