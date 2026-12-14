@@ -1781,6 +1781,64 @@ class TestBundleA19(TempStoreCase):
         self.assertEqual(app._auto_resume_campaign, "")
 
 
+class TestBundleB19(TempStoreCase):
+    """v1.9 Bundle B: preflight must dedupe CC/BCC like the worker
+    and the simulator (M1); the dry-run report must say its
+    per-server split is first-fit (M2)."""
+
+    def _ses_server(self):
+        return dict(id="s1", name="SES", host="smtp.example.com",
+                    port=587, username="a@example.com",
+                    from_email="a@example.com",
+                    provider="Amazon SES (sandbox)", daily_limit=200,
+                    active=True)
+
+    def _tpl(self):
+        return dict(name="T", subject="Hi", body="Hello",
+                    format="Plain text")
+
+    def test_preflight_dedupes_cc_bcc_at_provider_limit(self):  # M1
+        # To a@, CC = a@ + 49 others: the real message has exactly
+        # 50 recipients (the SES per-message limit), but the old
+        # 1 + len(CC) count read 51 and blocked the send.
+        cc = ["a@example.com"] + [f"c{i}@example.com"
+                                  for i in range(49)]
+        checks = mf.preflight_checks(
+            dict(name="L"), self._tpl(), [self._ses_server()],
+            [dict(email="a@example.com")], cc=cc, bcc=[])
+        self.assertFalse(
+            any(c[0] == "error" for c in checks),
+            f"deduped 50-recipient message blocked: {checks}")
+        ok = [t for level, t in checks if level == "ok"]
+        self.assertTrue(any("50 recipients" in t for t in ok), ok)
+
+    def test_preflight_dedupes_cc_against_bcc(self):  # M1
+        checks = mf.preflight_checks(
+            dict(name="L"), self._tpl(), [self._ses_server()],
+            [dict(email="a@example.com")],
+            cc=["a@example.com", "b@example.com"],
+            bcc=["b@example.com", "c@example.com"])
+        # To a@ + CC/BCC {a@, b@, c@} = 3 recipients, not 5.
+        ok = [t for level, t in checks if level == "ok"]
+        self.assertTrue(any("3 recipients" in t for t in ok), ok)
+
+    def test_dry_run_report_states_first_fit_split(self):  # M2
+        store = mf.Store.__new__(mf.Store)
+        store.data = mf.empty_data()
+        srv = dict(name="S", host="smtp.example.com", port=587,
+                   username="a@example.com", from_email="a@example.com",
+                   provider="Gmail (free)", daily_limit=500,
+                   active=True, id="s1")
+        store.data["servers"] = [srv]
+        store._today_cache = {}
+        sim = mf.simulate_campaign(
+            store, [dict(email="a@example.com")],
+            dict(delay=0), [srv])
+        summary = mf.dry_run_summary(
+            [dict(email="a@example.com")], 0, 0, {}, simulation=sim)
+        self.assertIn("first-fit", summary.lower())
+
+
 class TestBundleB18(TempStoreCase):
     """v1.8 Bundle B: dry-run recipient dedup (M1), refused CC/BCC
     auto-suppress (M2), recipient-count cap fallbacks (M5)."""

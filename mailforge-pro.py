@@ -1382,6 +1382,18 @@ def effective_capacity_summary(servers, store, today=None):
     return total_cap, total_left, excluded
 
 
+def cc_bcc_recipients(cc=None, bcc=None):
+    """Deduped CC/BCC recipient set (v1.9 M1): addresses are
+    lower-cased and stripped, and repeats across CC and BCC count
+    once — the same set the worker builds per message. Every
+    recipient count that adds CC/BCC must use this helper, not
+    len(cc) + len(bcc): CC'ing yourself used to read as an extra
+    recipient and could even block a send at a provider limit."""
+    return {str(a).strip().lower()
+            for a in list(cc or []) + list(bcc or [])
+            if str(a).strip()}
+
+
 def preflight_checks(lst, tpl, servers, sendable, n_suppressed=0,
                      n_invalid=0, footer="", attachments=None,
                      remaining_total=None, subject_b="",
@@ -1392,7 +1404,21 @@ def preflight_checks(lst, tpl, servers, sendable, n_suppressed=0,
     checks = []
     enabled = [x for x in servers if x.get("active", True)]
     cc, bcc = list(cc or []), list(bcc or [])
-    per_message = 1 + len(cc) + len(bcc)
+    # v1.9 M1: deduped per message. Preflight DOES receive the
+    # sendable contacts, so the honest count is the worst case
+    # over them — |{To} ∪ CC/BCC| per contact — not 1 + |CC/BCC|,
+    # which still double-counts a CC that equals the To (the
+    # audit's "no per-contact To" premise was wrong; the count
+    # here proves it: CC'ing yourself at a limit of 50 must read
+    # 50, not 51). total_recipients is the exact sum, used for
+    # the capacity warning; per_message is the worst case, used
+    # for the provider per-message limit check.
+    _cc_bcc = cc_bcc_recipients(cc, bcc)
+    _per_contact = [len({str(c.get("email", "")).strip().lower()}
+                       | _cc_bcc) for c in (sendable or [])]
+    per_message = max(_per_contact) if _per_contact \
+        else 1 + len(_cc_bcc)
+    total_recipients = sum(_per_contact)
     if not lst:
         checks.append(("error", "No contact list selected."))
     if not tpl:
@@ -1404,14 +1430,14 @@ def preflight_checks(lst, tpl, servers, sendable, n_suppressed=0,
                                 "invalid or duplicate)."))
     if sendable:
         checks.append(("ok", f"{len(sendable)} sendable message(s) "
-                             f"({len(sendable) * per_message} recipients "
+                             f"({total_recipients} recipients "
                              f"counting CC/BCC); {n_suppressed} "
                              f"suppressed, {n_invalid} invalid skipped."))
     if remaining_total is not None and sendable \
-            and remaining_total < len(sendable) * per_message:
+            and remaining_total < total_recipients:
         checks.append(("warn", f"Today's capped capacity "
                                f"({remaining_total}) is less than "
-                               f"{len(sendable) * per_message} recipients "
+                               f"{total_recipients} recipients "
                                "— the campaign will auto-pause at "
                                "the cap."))
     # From / Reply-To validity + alignment (M7/C).
@@ -2722,13 +2748,14 @@ def simulate_campaign(store, sendable, options, servers,
                if str(c.get("email", "")).lower() not in already]
     cc = options.get("cc") or []
     bcc = options.get("bcc") or []
-    # v1.8 M1: CC/BCC are deduped against each other AND against
-    # each message's To, exactly as the worker does — CC'ing
-    # yourself is 1 recipient, not 2. per_message is the worst
-    # case (To distinct from CC/BCC), used for the ETA maths;
-    # each message is fitted with its own deduped count.
-    _cc_bcc = {str(a).strip().lower()
-               for a in list(cc) + list(bcc) if str(a).strip()}
+    # v1.8 M1 / v1.9 M1: CC/BCC are deduped against each other AND
+    # against each message's To, exactly as the worker does — via
+    # the shared cc_bcc_recipients() helper, so preflight, the
+    # simulator and the worker can never drift apart again.
+    # per_message is the worst case (To distinct from CC/BCC),
+    # used for the ETA maths; each message is fitted with its own
+    # deduped count.
+    _cc_bcc = cc_bcc_recipients(cc, bcc)
     per_message = 1 + len(_cc_bcc)
     deduped = dedupe_servers(servers, store._counter_key)
     # Worker-style assignment, read-only: a message goes to the
@@ -2834,7 +2861,10 @@ def dry_run_summary(sendable, n_suppressed, n_invalid, options=None,
     options = options or {}
     cc = options.get("cc") or []
     bcc = options.get("bcc") or []
-    per_message = 1 + len(cc) + len(bcc)
+    # v1.9 M1: same deduped count as preflight and the simulator
+    # (this legacy no-simulation path had the same 1 + len(CC) +
+    # len(BCC) over-count).
+    per_message = 1 + len(cc_bcc_recipients(cc, bcc))
     if simulation is not None:
         sendable_n = simulation["pending"]
         recipients = simulation["recipients"]
@@ -2898,6 +2928,15 @@ def dry_run_summary(sendable, n_suppressed, n_invalid, options=None,
             lines.append(
                 f"Would send now: {simulation['would_send']} "
                 "(fits today's remaining capacity).")
+        # v1.9 M2: the simulator assigns each message to the FIRST
+        # fitting server; the live worker round-robins across
+        # servers. Totals, would-send/would-pause and ETA agree;
+        # a per-server split would not, so none is claimed.
+        lines.append(
+            "Server split in this simulation is first-fit (each "
+            "message to the first server with room for it); the "
+            "live worker round-robins, so per-server counts may "
+            "differ while the totals above agree.")
         if simulation["days"]:
             lines.append(
                 f"Estimated: ~{simulation['eta_minutes']:.0f} min to "
