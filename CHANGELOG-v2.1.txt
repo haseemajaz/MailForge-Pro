@@ -1,0 +1,97 @@
+MailForge Pro - Changelog
+Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
+==========================================================
+
+v2.1.0 (2026-12-16) - uncertain delivery, swallow sweep,
+900x600 table fit
+----------------------------------------------------------------
+Implemented from the v2.1 improvement audit (A -> B -> C -> D).
+134 unit tests + ruff (bug-catching subsets) + GUI smoke with
+tab/dialog assertions (Ubuntu xvfb and Windows) in CI on
+Ubuntu/Windows/macOS x Python 3.9/3.12/3.13/3.14, now also on
+tag pushes. Data schema stays v3; v2.0 data loads unchanged
+(a new uncertain_emails progress list is created only when a
+send-phase disconnect happens). The feature surface is
+CONVERGED again after v2.1 (fifth confirmation): future cycles
+only on user demand, provider-limit changes, or
+Windows-acceptance findings. This is a small integrity patch
+(roughly half the size of v2.0), not a feature cycle. No High
+was found in the v2.1 audit.
+
+A. CORRECTNESS - UNCERTAIN DELIVERY
+- M1: v2.0 M2 stopped the automatic retry of a disconnect
+  raised by send_message itself, but the worker then marked
+  the recipient a plain failure — and the next resume prompt
+  promised "N failure(s) that will be retried", so a manual
+  resume re-mailed every ambiguous recipient. If the server
+  had accepted the first copy, that was the exact duplicate
+  v2.0 M2 was built to prevent, returned through the resume
+  path. A send-phase disconnect is now tracked distinctly:
+  the worker marks the recipient in a separate
+  uncertain_emails progress list (never in failed_emails),
+  and the log row carries the note "delivery uncertain — the
+  server dropped the connection after sending; check before
+  retrying". The resume prompt says how many failures are
+  uncertain, and retries them only on a second, explicit
+  confirmation; declining leaves them marked and unmailed
+  for that run. An auto-resume never retries them. A later
+  confirmed send clears the uncertainty, and a later certain
+  failure supersedes it. A run that skips uncertain
+  recipients no longer counts as "completed", so progress is
+  kept instead of being wiped. Tests: a fake connection that
+  accepts then disconnects lands the recipient in the
+  uncertain set, not failed_emails; a resume retries certain
+  failures only when the uncertain retry is declined, retries
+  them when confirmed, and an auto-resume skips them.
+  Honest catch along the way: the first version of this fix
+  still cleared progress when a run finished with zero plain
+  failures — the tests caught it, and "completed" now also
+  requires no uncertain recipients skipped.
+
+B. HONESTY & HYGIENE
+- L2: the remaining user-visible silent swallows are logged
+  instead of passing silently. A failed periodic flush is
+  logged and the flush loop re-arms anyway (it used to die
+  with the failure, silently losing saves for the session);
+  a failed schedule-check re-arm is logged (a silent death
+  of the scheduler); a schedule notice that cannot be shown
+  is logged as a warning; an unreadable campaign form state
+  is logged (the dirty check used to go blind silently);
+  a failed .bak safety copy before a save is logged as a
+  warning. Cleanup guards (conn.quit/close, file chmod,
+  lock release, after_cancel) and data-tolerant fallbacks
+  are deliberately untouched — no churn.
+- L3: send_one (test email / seed test) now tags a
+  disconnect from send_message as SendPhaseDisconnectError,
+  exactly as send_via_cached does, so the test/seed failure
+  message carries the same "delivery uncertain" wording as a
+  campaign send. A disconnect during connect stays untagged.
+  Tests: send-phase disconnect raises the tagged error;
+  connect-phase disconnect does not.
+
+C. VISUAL & POLISH
+- L1: the Limits and SMTP tables scrolled horizontally at
+  the 900x600 minimum window since v1.7. Their column
+  widths are narrowed (Limits 1010 -> 736, SMTP 844 -> 756)
+  so both tables now fit without a horizontal scrollbar —
+  verified at runtime (xview (0.0, 1.0)) and in screenshots.
+  Long Notes text is still clipped inside its column, as
+  Treeview clips all long cells; nothing is hidden behind a
+  scrollbar any more.
+- screenshot.png refreshed (Dashboard, 1024x768, light
+  theme) and all 9 tabs re-captured at 900x600 in light and
+  dark and read: no visual drift since v2.0.
+
+D. 2.1.0 CUT
+- Version 2.1.0 everywhere, deterministic zip from the single
+  packaging script (tools/package_release.py), tag-triggered CI
+  + draft release workflow unchanged.
+
+Deliberately NOT built (see the v2.1 audit for the reasons):
+IMAP bounce/unsubscribe processing, multi-language UI, DNS
+auto-verification, open/click tracking (never), multi-campaign
+queue, HTML editor, update checker, CLI mode, ruff style sweep.
+
+Still unverified on a real Windows PC: live SMTP send and the
+Windows DPAPI password round-trip (WINDOWS-ACCEPTANCE.md).
+That remains the highest-value remaining item.
