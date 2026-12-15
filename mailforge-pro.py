@@ -4400,15 +4400,18 @@ class App(tk.Tk if tk is not None else object):
 
     # ---------------- SMTP servers ---------------------------------
     def _smtp_tab(self):
+        # v2.1 L1: column widths total 756 (was 844) so the
+        # table fits the 900x600 minimum window without a
+        # horizontal scrollbar; stretch columns take up the slack.
         frame, self.srv_tree = self._make_tree(self.tab_smtp, [
-            ("name", "Name", 108, "w", True), ("host", "Host", 138, "w", True),
-            ("user", "Username", 138, "w", True),
-            ("provider", "Provider", 118, "w", True),
+            ("name", "Name", 96, "w", True), ("host", "Host", 120, "w", True),
+            ("user", "Username", 120, "w", True),
+            ("provider", "Provider", 96, "w", True),
             ("cap", "Cap", 52, "e", False),
             ("sent", "Sent", 52, "e", False),
             ("left", "Left", 52, "e", False),
             ("enabled", "On", 58, "w", False),
-            ("health", "Health", 128, "w", True)])
+            ("health", "Health", 110, "w", True)])
         frame.pack(fill="both", expand=True)
         self.srv_tree.bind("<<TreeviewSelect>>",
                            lambda e: self._update_button_states())
@@ -7263,12 +7266,15 @@ class App(tk.Tk if tk is not None else object):
 
     # ---------------- Send Limits tab ------------------------------
     def _limits_tab(self):
+        # v2.1 L1: column widths total 736 (was 1010) so the
+        # table fits the 900x600 minimum window without a
+        # horizontal scrollbar; Notes stretches to fill.
         frame, tree = self._make_tree(self.tab_limits, [
-            ("provider", "Provider", 210, "w", True),
-            ("daily", "Daily cap", 130, "e", False),
-            ("minute", "Per minute", 100, "e", False),
-            ("message", "Per message", 110, "e", False),
-            ("notes", "Notes", 460, "w", True)])
+            ("provider", "Provider", 160, "w", True),
+            ("daily", "Daily cap", 96, "e", False),
+            ("minute", "Per minute", 84, "e", False),
+            ("message", "Per message", 96, "e", False),
+            ("notes", "Notes", 300, "w", True)])
         frame.pack(fill="both", expand=True)
         for i, p in enumerate(PROVIDERS):
             tree.insert("", "end", tags=("odd" if i % 2 else "even",),
