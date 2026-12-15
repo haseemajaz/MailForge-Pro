@@ -2184,5 +2184,59 @@ class TestBundleA20(TempStoreCase):
         self.assertEqual(len(calls), 2)
 
 
+class TestBundleB20(TempStoreCase):
+    """v2.0 Bundle B: _today_cache invalidation (L3), schedule
+    check logging (L4), dry-run legacy dedup (L2). Tests first —
+    L2 and L4 fail on v1.9.0; L3 pins behaviour that already
+    holds (migrate_counter_key clears the cache)."""
+
+    def test_l3_counter_migration_invalidates_today_cache(self):
+        store = mf.Store()
+        a = dict(id="a", host="h1", username="u")
+        b = dict(id="b", host="h2", username="u")
+        store.record_sent(a)
+        store.record_sent(a)
+        self.assertEqual(store.sent_today(a), 2)  # fills the cache
+        store.migrate_counter_key(a, b)
+        self.assertEqual(store.sent_today(a), 0)  # bucket moved away
+        self.assertEqual(store.sent_today(b), 2)
+        store.migrate_counter_key(b, a)  # A -> B -> A in one day
+        self.assertEqual(store.sent_today(a), 2)
+        self.assertEqual(store.sent_today(b), 0)
+
+    def test_l4_schedule_check_logs_exceptions(self):
+        app = mf.App.__new__(mf.App)
+        app.store = mf.Store()
+        app.store.data["campaigns"] = [dict(
+            id="c1", name="Camp", schedule_at="2000-01-01 00:00")]
+        app.send_state = dict(running=False, paused=False, stop=False)
+        app._aux_running = lambda: False
+        app.after = lambda ms, fn=None: None  # no re-arm recursion
+        app._schedule_declined = set()
+        app._schedule_retry_after = {}
+        app._set_schedule_notice = lambda text: None
+        # Force a failure inside the tick (due campaign + dirty
+        # check raising) — it must be logged, not swallowed.
+        app._form_dirty = lambda: 1 / 0
+        with self.assertLogs("mailforge", level="ERROR") as cm:
+            app._schedule_check()
+        self.assertTrue(any("Schedule check failed" in m
+                            for m in cm.output), cm.output)
+
+    def test_l2_dry_run_legacy_path_dedupes_cc_against_to(self):
+        # No simulation: CC'ing the To must not count twice.
+        summary = mf.dry_run_summary(
+            [dict(email="x@example.com")], 0, 0,
+            dict(cc=["x@example.com"], bcc=[]))
+        self.assertIn("Recipients counting CC/BCC: 1 (1 per message)",
+                      summary)
+        summary2 = mf.dry_run_summary(
+            [dict(email="x@example.com"), dict(email="y@example.com")],
+            0, 0, dict(cc=["x@example.com"], bcc=[]))
+        # x@: 1 recipient (To == CC); y@: 2 (To + CC). Total 3.
+        self.assertIn("Recipients counting CC/BCC: 3 (2 per message)",
+                      summary2)
+
+
 if __name__ == "__main__":
     unittest.main()

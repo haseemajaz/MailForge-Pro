@@ -2907,7 +2907,14 @@ def dry_run_summary(sendable, n_suppressed, n_invalid, options=None,
         largest = simulation["largest_domain"]
     else:
         sendable_n = len(sendable)
-        recipients = len(sendable) * per_message
+        # v2.0 L2: dedupe per contact, like the simulator — a CC
+        # equal to the To is one recipient, not two. (v1.9 M1
+        # deduped CC against BCC here, but not against the To.)
+        _cc_bcc = cc_bcc_recipients(cc, bcc)
+        _counts = [len({str(c.get("email", "")).strip().lower()}
+                       | _cc_bcc) for c in sendable]
+        recipients = sum(_counts)
+        per_message = max(_counts) if _counts else per_message
         domains = {}
         for c in sendable:
             d = str(c.get("email", "")).rsplit("@", 1)[-1].lower()
@@ -3375,7 +3382,11 @@ class App(tk.Tk if tk is not None else object):
                                     self._auto_resume_retry_after = \
                                         time.time() + 300
         except Exception:
-            pass
+            # v2.0 L4: the tick used to swallow everything — a
+            # failure was invisible (the re-arm below still ran,
+            # so ticks continued). Log it; the tick self-heals
+            # on the next 30 s pass.
+            logger.exception("Schedule check failed")
         try:
             self.after(30000, self._schedule_check)
         except Exception:
