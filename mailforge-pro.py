@@ -467,7 +467,8 @@ def validate_data(loaded):
     for key, prog in progress.items():
         if not isinstance(prog, dict):
             return None, f"'campaign_progress.{key}' must be an object"
-        for field in ("sent_emails", "failed_emails"):
+        for field in ("sent_emails", "failed_emails",
+                      "uncertain_emails"):
             emails = prog.get(field, [])
             if not isinstance(emails, list) or not all(
                     isinstance(e, str) for e in emails):
@@ -681,7 +682,8 @@ def validate_data(loaded):
                                 prog["template"])
         if _key in _new_progress:  # merge, never lose resume state
             _old = _new_progress[_key]
-            for _f in ("sent_emails", "failed_emails"):
+            for _f in ("sent_emails", "failed_emails",
+                       "uncertain_emails"):
                 _seen = {e.lower() for e in _old.get(_f, [])}
                 _old[_f] = list(_old.get(_f, [])) + [
                     e for e in prog.get(_f, [])
@@ -1159,6 +1161,10 @@ class ConnectPhaseError(Exception):
     def __init__(self, original):
         super().__init__(str(original))
         self.original = original
+
+
+UNCERTAIN_DELIVERY_NOTE = ("delivery uncertain — the server dropped "
+    "the connection after sending; check before retrying")
 
 
 class SendPhaseDisconnectError(smtplib.SMTPServerDisconnected):
@@ -3125,6 +3131,15 @@ def send_one(server, contact, template, reply_to=None, **message_kwargs):
         refused = send_message_checked(
             conn, build_message(server, contact, template,
                                 reply_to=reply_to, **message_kwargs))
+    except Exception as e:
+        # v2.1 L3: smtp_connect is outside this try, so any
+        # disconnect here came from send_message itself — the
+        # server may already have accepted the message. Tag the
+        # phase (as send_via_cached does) so callers can surface
+        # the delivery uncertainty instead of a plain failure.
+        if _is_disconnect_error(e):
+            raise SendPhaseDisconnectError(e) from e
+        raise
     finally:
         try:
             conn.quit()
@@ -6258,7 +6273,8 @@ class App(tk.Tk if tk is not None else object):
         if not key:
             return
         prog = self.store.data.setdefault("campaign_progress", {}).setdefault(
-            key, dict(sent_emails=[], failed_emails=[], list="", template=""))
+            key, dict(sent_emails=[], failed_emails=[],
+                      uncertain_emails=[], list="", template=""))
         sent_set = self._progress_set(key, "sent_emails")
         if email.lower() not in sent_set:
             sent_set.add(email.lower())
@@ -6268,20 +6284,47 @@ class App(tk.Tk if tk is not None else object):
             failed_set.discard(email.lower())
             prog["failed_emails"] = [e for e in prog.get("failed_emails", [])
                                      if e.lower() != email.lower()]
-    def _mark_progress_failed(self, key, email):
+        # v2.1 M1: a confirmed send resolves the uncertainty too.
+        uncertain_set = self._progress_set(key, "uncertain_emails")
+        if email.lower() in uncertain_set:
+            uncertain_set.discard(email.lower())
+            prog["uncertain_emails"] = [
+                e for e in prog.get("uncertain_emails", [])
+                if e.lower() != email.lower()]
+    def _mark_progress_failed(self, key, email, uncertain=False):
+        # v2.1 M1: a send-phase disconnect is ambiguous (the
+        # server may already have accepted the message), so it
+        # is tracked in a separate uncertain_emails list instead
+        # of plain failed_emails — a resume must never blindly
+        # re-mail it. A later certain failure supersedes the
+        # uncertainty, and vice versa.
         if not key:
             return
         prog = self.store.data.setdefault("campaign_progress", {}).setdefault(
-            key, dict(sent_emails=[], failed_emails=[], list="", template=""))
+            key, dict(sent_emails=[], failed_emails=[],
+                      uncertain_emails=[], list="", template=""))
+        if uncertain:
+            uncertain_set = self._progress_set(key, "uncertain_emails")
+            if email.lower() not in uncertain_set:
+                uncertain_set.add(email.lower())
+                prog.setdefault("uncertain_emails", []).append(email)
+            return
         failed_set = self._progress_set(key, "failed_emails")
         if email.lower() not in failed_set:
             failed_set.add(email.lower())
             prog.setdefault("failed_emails", []).append(email)
+        uncertain_set = self._progress_set(key, "uncertain_emails")
+        if email.lower() in uncertain_set:
+            uncertain_set.discard(email.lower())
+            prog["uncertain_emails"] = [
+                e for e in prog.get("uncertain_emails", [])
+                if e.lower() != email.lower()]
     def _clear_progress(self, key):
         if key:
             self.store.data.setdefault("campaign_progress", {}).pop(key, None)
             self._progress_sets.pop((key, "sent_emails"), None)
             self._progress_sets.pop((key, "failed_emails"), None)
+            self._progress_sets.pop((key, "uncertain_emails"), None)
 
     def _send_problem(self, message, auto):
         """Surface a start-send problem: modal for a manual start,
@@ -6455,19 +6498,48 @@ class App(tk.Tk if tk is not None else object):
         # --- resume decision (still no mutation until chosen) ---
         already = prog.get("sent_emails", []) if prog else []
         failed_before = prog.get("failed_emails", []) if prog else []
+        # v2.1 M1: delivery-uncertain recipients are NOT blindly
+        # retried. An auto-resume never retries them; a manual
+        # resume asks a second, explicit question about them.
+        uncertain_before = prog.get("uncertain_emails", []) \
+            if prog else []
         resume_emails = set()
+        uncertain_skip = set()
         start_over = False
-        if already or failed_before:
+        if already or failed_before or uncertain_before:
+            _bits = [f"already sent to {len(already)} contact(s)"]
+            if failed_before:
+                _bits.append(f"{len(failed_before)} failure(s) that "
+                             "will be retried")
+            if uncertain_before:
+                _bits.append(f"{len(uncertain_before)} delivery-"
+                             "uncertain (server dropped after sending — "
+                             "check before retrying)")
             if auto or messagebox.askyesno(
                     APP_NAME,
-                    f"This campaign (same name, list and template) "
-                    f"already sent to {len(already)} contact(s)"
-                    + (f", with {len(failed_before)} failure(s) that "
-                       f"will be retried" if failed_before else "")
-                    + f".\n\nResume from where it stopped?\n"
+                    "This campaign (same name, list and template) "
+                    + ", with ".join(_bits)
+                    + ".\n\nResume from where it stopped?\n"
                     f"Yes = resume (skip the {len(already)} already sent), "
                     f"No = start over and send to everyone again."):
                 resume_emails = {e.lower() for e in already}
+                if auto:
+                    uncertain_skip = {e.lower()
+                                      for e in uncertain_before}
+                elif uncertain_before and messagebox.askyesno(
+                        APP_NAME,
+                        f"{len(uncertain_before)} contact(s) had "
+                        "their delivery left uncertain — the server "
+                        "dropped the connection after sending, so a "
+                        "copy may already have been delivered.\n\n"
+                        "Retry them too?\n"
+                        "Yes = retry them as well, No = retry only "
+                        "the certain failures; the uncertain ones "
+                        "stay marked and are not mailed this run."):
+                    uncertain_skip = set()
+                else:
+                    uncertain_skip = {e.lower()
+                                      for e in uncertain_before}
             else:
                 start_over = True
         # --- mutation phase: everything validated above ---
@@ -6486,6 +6558,7 @@ class App(tk.Tk if tk is not None else object):
         p["list_id"] = lst.get("id", "")
         p["template_id"] = tpl.get("id", "")
         p.setdefault("failed_emails", [])
+        p.setdefault("uncertain_emails", [])
         p["campaign_id"] = campaign_id
         if scheduled_campaign is not None:
             # Cleared only now: validation passed, worker starting.
@@ -6502,7 +6575,7 @@ class App(tk.Tk if tk is not None else object):
             target=self._send_worker,
             args=(lst, tpl, delay, servers, key, resume_emails,
                   max(0, batch_size), max(0.0, batch_pause), _reply_to,
-                  options),
+                  options, uncertain_skip),
             daemon=True)
         self.send_thread.start()
         return True
@@ -6516,7 +6589,8 @@ class App(tk.Tk if tk is not None else object):
         self.send_state["stop"] = True
 
     def _send_worker(self, lst, tpl, delay, servers, camp_name="", resume_emails=None,
-                     batch_size=0, batch_pause=0.0, reply_to="", options=None):
+                     batch_size=0, batch_pause=0.0, reply_to="", options=None,
+                     uncertain_skip=None):
         # v1.5: circuit breaker for server-level failures (auth /
         # connect): a broken server is taken out of rotation after
         # 3 consecutive server-level failures instead of failing
@@ -6537,7 +6611,12 @@ class App(tk.Tk if tk is not None else object):
                 continue
             _seen.add(_e); contacts.append(_c)
         total = len(contacts); done = sent = failed = skipped = resumed = 0
+        uncertain_skipped = 0
         resume_emails = resume_emails or set()
+        # v2.1 M1: delivery-uncertain recipients are NOT mailed
+        # on this run unless the user explicitly confirmed
+        # retrying them (auto-resume never does).
+        uncertain_skip = {e.lower() for e in (uncertain_skip or [])}
         sendable, n_black, n_invalid = self._sendable_contacts(lst)
         capped_out = False
         build_aborted = False  # v1.7 M1: local build error aborts
@@ -6567,6 +6646,11 @@ class App(tk.Tk if tk is not None else object):
                 email = contact.get("email", "")
                 if email.lower() in resume_emails:
                     resumed += 1
+                    self.after(0, lambda d=done: self.progress.config(
+                        maximum=total, value=d))
+                    continue
+                if email.lower() in uncertain_skip:
+                    uncertain_skipped += 1
                     self.after(0, lambda d=done: self.progress.config(
                         maximum=total, value=d))
                     continue
@@ -6793,9 +6877,20 @@ class App(tk.Tk if tk is not None else object):
                     failed += 1
                     last_send_per_domain[
                         email.rsplit("@", 1)[-1].lower()] = time.time()
-                    self._mark_progress_failed(camp_name, email)
+                    # v2.1 M1: a disconnect from send_message
+                    # itself is ambiguous — the server may already
+                    # have accepted the message. Mark it
+                    # uncertain, not a plain failure, and say so
+                    # in the log, so a resume never blindly
+                    # re-mails it (v2.0 M2's duplicate, returned
+                    # through the resume path).
+                    uncertain = isinstance(exc, SendPhaseDisconnectError)
+                    self._mark_progress_failed(
+                        camp_name, email, uncertain=uncertain)
+                    log_err = (f"{err} ({UNCERTAIN_DELIVERY_NOTE})"
+                               if uncertain else err)
                     self._log(server, email, eff_tpl.get("subject", ""),
-                              "failed", err,
+                              "failed", log_err,
                               **self._log_meta(options, tpl, variant))
                     _refused_code = None
                     _entry = refused_for(email, refused)
@@ -6808,8 +6903,12 @@ class App(tk.Tk if tk is not None else object):
                                 and _smtp_code(exc) in (550, 551, 553))):
                         self._pending_suppress.append(email.lower())
                     retry_note = f" (after {attempts} attempts)" if attempts > 1 else ""
-                    self.after(0, lambda e=email, err=err, rn=retry_note:
-                               self._say(f"FAILED -> {e}{rn}: {err}"))
+                    un_note = (" (delivery uncertain)"
+                               if isinstance(exc, SendPhaseDisconnectError)
+                               else "")
+                    self.after(0, lambda e=email, err=err, rn=retry_note,
+                               un=un_note:
+                               self._say(f"FAILED -> {e}{rn}{un}: {err}"))
                 if done % 20 == 0 or done >= total:
                     self.after(0, lambda d=done: (
                         self.progress.config(maximum=total, value=d),
@@ -6829,7 +6928,12 @@ class App(tk.Tk if tk is not None else object):
             conns.clear()
             completed = (not self.send_state["stop"] and not capped_out
                          and not build_aborted
-                         and done >= total and failed == 0)
+                         and done >= total and failed == 0
+                         # v2.1 M1: skipped-uncertain recipients are
+                         # unfinished work — clearing progress here
+                         # would lose the only record that their
+                         # delivery is uncertain.
+                         and uncertain_skipped == 0)
             if completed:
                 self._clear_progress(camp_name)
             self._pending_saves = getattr(self, "_pending_saves", 0) + 1
@@ -6839,6 +6943,9 @@ class App(tk.Tk if tk is not None else object):
             self.after(0, lambda: (
                 self._say(f"Finished. Sent: {sent}  Failed: {failed}  "
                           f"Skipped: {skipped}  Resumed (already sent): {resumed}"
+                          + (f"  Uncertain (not retried): "
+                             f"{uncertain_skipped}" if uncertain_skipped
+                             else "")
                           + ("" if completed else
                              "  Progress kept — start again to resume/retry.")),
                 self.refresh_all(),

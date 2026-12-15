@@ -2264,5 +2264,171 @@ class TestBundleB20(TempStoreCase):
                       summary2)
 
 
+class TestBundleA21(TempStoreCase):
+    """v2.1 Bundle A: uncertain delivery (M1). Tests first — all
+    fail on v2.0.0: a send-phase disconnect is marked a plain
+    failure there, and a resume blindly retries it."""
+
+    def _var(self, value=""):
+        class Var:
+            def __init__(self, v): self.v = v
+            def get(self): return self.v
+            def set(self, v): self.v = v
+            def insert(self, i, v): self.v = v
+            def delete(self, a, b): self.v = ""
+        return Var(value)
+
+    def _resume_app(self, contacts):
+        app = make_worker_app()
+        app.send_state = dict(running=False, paused=False, stop=False)
+        app._loaded_campaign_id = "c1"
+        app.store.data["campaigns"] = [dict(
+            id="c1", name="C", list="L", template="T")]
+        app.store.data["campaign_progress"]["id:c1"] = dict(
+            sent_emails=["s@example.com"],
+            failed_emails=["f@example.com"],
+            uncertain_emails=["u@example.com"],
+            list="L", template="T", campaign_id="c1")
+        app.camp_name = self._var("C")
+        app.camp_reply = self._var("")
+        app._campaign_inputs = lambda: (
+            dict(name="L", id="l1", contacts=contacts),
+            dict(name="T", id="t1", subject="Hi", body="B"), 0)
+        app._campaign_numbers = lambda quiet=False: (0, 50, 0.0)
+        app._campaign_options = lambda quiet=False: dict(
+            footer="", domain_delay=0, cc=[], bcc=[], dry_run=False,
+            auto_suppress=False, subject_b="", ab_enabled=False,
+            attachments=[], schedule_at="", window_start="",
+            window_end="", auto_resume=False)
+        app._preflight = lambda quiet=False: []
+        app._update_button_states = lambda: None
+        app.store.data["servers"] = [srv_dict("a", "h1")]
+        return app
+
+    def test_m1_send_phase_disconnect_marks_uncertain_not_failed(self):
+        app = make_worker_app()
+        class FakeConn:
+            def send_message(self, msg):
+                raise smtplib.SMTPServerDisconnected(
+                    "Connection unexpectedly closed")
+            def quit(self): pass
+            def close(self): pass
+        orig = mf.smtp_connect
+        mf.smtp_connect = lambda server: FakeConn()
+        try:
+            app._send_worker(
+                dict(name="L", contacts=[dict(email="x@example.com")]),
+                dict(name="T", subject="Hi", body="B",
+                     format="Plain text"),
+                0, [srv_dict("a", "h1")], camp_name="k", options={})
+        finally:
+            mf.smtp_connect = orig
+        prog = app.store.data["campaign_progress"].get("k", {})
+        self.assertEqual(prog.get("uncertain_emails", []),
+                         ["x@example.com"])
+        self.assertEqual(prog.get("failed_emails", []), [])
+        rows = [r for r in app.store.data["log"]
+                if r["email"] == "x@example.com"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "failed")
+        self.assertIn("delivery uncertain", rows[0]["error"])
+
+    def test_m1_mark_uncertain_moves_between_sets(self):
+        app = make_worker_app()
+        app._mark_progress_failed("k", "x@example.com", uncertain=True)
+        prog = app.store.data["campaign_progress"]["k"]
+        self.assertEqual(prog["uncertain_emails"], ["x@example.com"])
+        self.assertEqual(prog["failed_emails"], [])
+        # A later certain failure supersedes the uncertainty.
+        app._mark_progress_failed("k", "x@example.com")
+        prog = app.store.data["campaign_progress"]["k"]
+        self.assertEqual(prog["failed_emails"], ["x@example.com"])
+        self.assertEqual(prog["uncertain_emails"], [])
+        # A later send clears both.
+        app._mark_progress_failed("k", "x@example.com", uncertain=True)
+        app._mark_progress_sent("k", "x@example.com")
+        prog = app.store.data["campaign_progress"]["k"]
+        self.assertEqual(prog["sent_emails"], ["x@example.com"])
+        self.assertEqual(prog["failed_emails"], [])
+        self.assertEqual(prog["uncertain_emails"], [])
+
+    def test_m1_validate_data_keeps_uncertain_emails(self):
+        data, err = mf.validate_data({
+            "campaign_progress": {"id:c1": dict(
+                sent_emails=[], failed_emails=[],
+                uncertain_emails=["u@example.com"],
+                name="C", list="L", template="T", campaign_id="c1")}})
+        self.assertEqual(err, "")
+        self.assertEqual(
+            data["campaign_progress"]["id:c1"]["uncertain_emails"],
+            ["u@example.com"])
+        _d, err2 = mf.validate_data({
+            "campaign_progress": {"id:c1": dict(
+                sent_emails=[], failed_emails=[],
+                uncertain_emails="not-a-list")}})
+        self.assertTrue(err2)
+
+    def _run_resume(self, app, answers, auto=False):
+        sent = []
+        class FakeConn:
+            def send_message(self, msg):
+                sent.append(msg["To"]); return {}
+            def quit(self): pass
+            def close(self): pass
+        orig_conn = mf.smtp_connect
+        mf.smtp_connect = lambda server: FakeConn()
+        orig_ask = mf.messagebox.askyesno
+        it = iter(answers)
+        mf.messagebox.askyesno = lambda *a, **k: next(it)
+        try:
+            self.assertTrue(app._start_send(auto=auto))
+            app.send_thread.join(timeout=10)
+        finally:
+            mf.smtp_connect = orig_conn
+            mf.messagebox.askyesno = orig_ask
+        self.assertFalse(app.send_thread.is_alive())
+        return sent
+
+    def test_m1_resume_retries_certain_only_when_uncertain_declined(self):
+        contacts = [dict(email=e) for e in (
+            "s@example.com", "f@example.com",
+            "u@example.com", "n@example.com")]
+        app = self._resume_app(contacts)
+        # Resume: yes. Retry the uncertain one too: no.
+        sent = self._run_resume(app, [True, False])
+        self.assertEqual(sorted(sent),
+                         ["f@example.com", "n@example.com"])
+        prog = app.store.data["campaign_progress"]["id:c1"]
+        self.assertEqual(prog["uncertain_emails"], ["u@example.com"])
+        self.assertEqual(prog["failed_emails"], [])
+
+    def test_m1_resume_retries_uncertain_when_confirmed(self):
+        contacts = [dict(email=e) for e in (
+            "s@example.com", "f@example.com",
+            "u@example.com", "n@example.com")]
+        app = self._resume_app(contacts)
+        # Resume: yes. Retry the uncertain one too: yes.
+        sent = self._run_resume(app, [True, True])
+        self.assertEqual(sorted(sent), ["f@example.com",
+                                        "n@example.com",
+                                        "u@example.com"])
+        # Everything sent, so the run completes and progress may
+        # be cleared outright — either way nothing stays uncertain.
+        prog = app.store.data["campaign_progress"].get("id:c1", {})
+        self.assertEqual(prog.get("uncertain_emails", []), [])
+        self.assertEqual(prog.get("failed_emails", []), [])
+
+    def test_m1_auto_resume_skips_uncertain(self):
+        contacts = [dict(email=e) for e in (
+            "s@example.com", "f@example.com",
+            "u@example.com", "n@example.com")]
+        app = self._resume_app(contacts)
+        sent = self._run_resume(app, [], auto=True)
+        self.assertEqual(sorted(sent),
+                         ["f@example.com", "n@example.com"])
+        prog = app.store.data["campaign_progress"]["id:c1"]
+        self.assertEqual(prog["uncertain_emails"], ["u@example.com"])
+
+
 if __name__ == "__main__":
     unittest.main()
