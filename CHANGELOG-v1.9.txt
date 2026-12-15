@@ -1,0 +1,87 @@
+MailForge Pro - Changelog
+Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
+==========================================================
+
+v1.9.0 (2026-12-15) - complete store-reset state, preflight /
+dry-run dedup honesty, theme logging, fresh screenshot
+----------------------------------------------------------------
+Implemented from the v1.9 improvement audit (A -> B -> C -> D).
+112 unit tests + ruff (bug-catching subsets) + GUI smoke with
+tab/dialog assertions (Ubuntu xvfb and Windows) in CI on
+Ubuntu/Windows/macOS x Python 3.9/3.12/3.13/3.14, now also on
+tag pushes. Data schema stays v3; v1.8 data loads unchanged.
+The feature surface is CONVERGED again after v1.9: future
+cycles only on user demand, provider-limit changes, or
+Windows-acceptance findings. This is a small integrity patch
+(roughly half the size of v1.8), not a feature cycle.
+
+A. CORRECTNESS - STALE STORE-KEYED STATE
+- H1: v1.8's _reset_store() cleared the progress cache but left
+  the rest of the store-keyed App state behind: the armed
+  auto-resume campaign name, its retry time, the pending
+  auto-suppress list and the loaded campaign id. Worst case, a
+  campaign capped out with auto-resume armed, then a backup was
+  restored (or a workspace imported) in the same session that
+  did not contain it — and when capacity returned the app
+  auto-sent whatever campaign happened to be loaded, with no
+  prompt. _reset_store() now clears all four fields, and as
+  defence in depth the auto-resume branch in _schedule_check
+  verifies the named campaign still exists in the store before
+  loading it; a missing campaign clears the pending resume and
+  says so on the dashboard instead of falling through to a
+  send. Regression coverage in the unit tests and the GUI smoke
+  script. One honest correction found while fixing this: the
+  audit said preflight "receives no per-contact To" — it does
+  receive the sendable contacts, so the fix in B uses the exact
+  per-contact counts (see below).
+- The v1.8 auto-resume dirty-form test was updated for the new
+  semantics: its pending campaign now exists in the store, as a
+  real pending campaign would.
+
+B. PREFLIGHT & DRY-RUN HONESTY
+- M1: the v1.8 dedup fix reached the simulator and the worker
+  but missed preflight, which still counted 1 + len(CC) +
+  len(BCC). One shared helper, cc_bcc_recipients(), is now used
+  by preflight, the simulator and the dry-run summary, so the
+  three can never drift apart again. Preflight computes the
+  exact per-message count |{To} u CC/BCC| for each sendable
+  contact (worst case for the provider per-message limit, exact
+  sum for the capacity warning). Boundary test: CC'ing yourself
+  with 49 other CCs at the Amazon SES 50-recipient limit reads
+  as 50 recipients and is no longer blocked as 51.
+- M2: the dry-run report now states its server split is
+  first-fit (each message to the first server with room for
+  it); the live worker round-robins, so per-server counts may
+  differ while the totals agree. No per-server split is claimed.
+
+C. VISUAL & POLISH
+- M3: _apply_theme() used to swallow every failure silently
+  (bare except: pass). Theme failures are now logged to the
+  "mailforge" logger (stderr by default), including the
+  traceback — a broken theme is visible instead of invisible.
+- Manual dry-run now returns False from _start_send (it starts
+  no worker; the docstring promises True iff the worker
+  started). The auto dry-run branch already returned False.
+- screenshot.png refreshed (9 tabs x light/dark at 900x600,
+  read): no visual drift since v1.8. Pre-existing only: the
+  Limits and SMTP tables still scroll horizontally at 900x600.
+- The draft-only release guard was NOT exercised in this cycle:
+  re-running the v1.8.0 release workflow needs an authenticated
+  GitHub session and none was available on the build VM (no gh
+  login, no browser). The guard reads correctly in source; it
+  still needs one real re-run after a publish to confirm it
+  no-ops.
+
+D. 1.9.0 CUT
+- Version 1.9.0 everywhere, deterministic zip from the single
+  packaging script (tools/package_release.py), tag-triggered CI
+  + draft release workflow unchanged.
+
+Deliberately NOT built (see the v1.9 audit for the reasons):
+IMAP bounce/unsubscribe processing, multi-language UI, DNS
+auto-verification, open/click tracking (never), multi-campaign
+queue, HTML editor, update checker, CLI mode, ruff style sweep.
+
+Still unverified on a real Windows PC: live SMTP send and the
+Windows DPAPI password round-trip (WINDOWS-ACCEPTANCE.md).
+That remains the highest-value remaining item.
