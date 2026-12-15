@@ -3689,6 +3689,22 @@ class App(tk.Tk if tk is not None else object):
         except Exception as e:
             self._log_theme_error("icon", e)
 
+    def _log_theme_error_once(self, kind, widget, exc):
+        """Log the first theme failure per widget class (v2.0 L1):
+        a broken per-widget theme used to be invisible (bare
+        except: pass), and logging every widget would spam — one
+        line per class per session is the bounded middle."""
+        # __dict__ (not getattr): App inherits Tk, whose
+        # __getattr__ delegates unknown attributes to self.tk
+        # and raises instead of returning a default.
+        logged = self.__dict__.get("_theme_error_logged")
+        if logged is None:
+            logged = self.__dict__["_theme_error_logged"] = set()
+        key = (kind, type(widget).__name__)
+        if key not in logged:
+            logged.add(key)
+            self._log_theme_error(f"{kind}:{type(widget).__name__}", exc)
+
     def _apply_theme_to_text(self, widget):
         """Lightweight per-widget theme (v1.7 D): _register_text
         used to re-run the whole _apply_theme() for every text
@@ -3703,8 +3719,8 @@ class App(tk.Tk if tk is not None else object):
                              selectforeground=c["selected_fg"],
                              highlightbackground=c["border"],
                              highlightcolor=c["accent"])
-        except Exception:
-            pass
+        except Exception as e:
+            self._log_theme_error_once("text", widget, e)
 
     def _apply_theme_to_tree(self, tree):
         """Lightweight per-tree theme (v1.7 D): tag colours only."""
@@ -3717,8 +3733,8 @@ class App(tk.Tk if tk is not None else object):
             tree.tag_configure("sent", foreground=c["ok"])
             tree.tag_configure("failed", foreground=c["danger"])
             tree.tag_configure("skipped", foreground=c["amber"])
-        except Exception:
-            pass
+        except Exception as e:
+            self._log_theme_error_once("tree", tree, e)
 
     def _register_text(self, widget):
         self._text_widgets.append(widget)

@@ -2184,6 +2184,32 @@ class TestBundleA20(TempStoreCase):
         self.assertEqual(len(calls), 2)
 
 
+class TestBundleC20(TempStoreCase):
+    """v2.0 Bundle C: bounded per-widget theme logging (L1).
+    Test first — fails on v1.9.0 (bare except: pass)."""
+
+    def test_l1_per_widget_theme_failure_logged_once_per_class(self):
+        app = mf.App.__new__(mf.App)
+        app._palette = dict(field="#fff", fg="#000", selected="#ccc",
+                            selected_fg="#000", border="#888",
+                            accent="#00f", zebra="#eee")
+        class BrokenText:
+            def configure(self, **kw):
+                raise RuntimeError("no such option")
+        class BrokenTree:
+            def tag_configure(self, *a, **k):
+                raise RuntimeError("bad tag")
+        with self.assertLogs("mailforge", level="WARNING") as cm:
+            app._apply_theme_to_text(BrokenText())
+            app._apply_theme_to_text(BrokenText())  # same class: silent
+            app._apply_theme_to_tree(BrokenTree())
+            app._apply_theme_to_tree(BrokenTree())  # same class: silent
+        text_lines = [m for m in cm.output if "Theme text:" in m]
+        tree_lines = [m for m in cm.output if "Theme tree:" in m]
+        self.assertEqual(len(text_lines), 1, cm.output)
+        self.assertEqual(len(tree_lines), 1, cm.output)
+
+
 class TestBundleB20(TempStoreCase):
     """v2.0 Bundle B: _today_cache invalidation (L3), schedule
     check logging (L4), dry-run legacy dedup (L2). Tests first —
