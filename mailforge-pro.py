@@ -67,6 +67,7 @@ higher quota for you, override the cap per-server in the editor.
 import base64
 import copy
 import hashlib
+import logging
 import math
 import mimetypes
 import csv
@@ -92,6 +93,11 @@ try:
 except Exception:  # headless test/CI environments without Tk
     tk = None
     filedialog = messagebox = simpledialog = ttk = None
+
+# Theme failures (v1.9 M3) and other diagnostics go here; with no
+# logging configured they land on stderr, so a terminal launch
+# shows them instead of swallowing them silently.
+logger = logging.getLogger("mailforge")
 
 APP_NAME = "MailForge Pro"
 APP_COPYRIGHT = "Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0."
@@ -3473,6 +3479,12 @@ class App(tk.Tk if tk is not None else object):
                      trough="#3f3f46", tab="#27272a"),
     }
 
+    def _log_theme_error(self, where, exc):
+        """Log a theme failure instead of swallowing it (v1.9 M3):
+        a broken theme used to be invisible. The traceback goes
+        to the module logger (stderr by default)."""
+        logger.warning("Theme %s failed: %s", where, exc, exc_info=True)
+
     def _apply_theme(self):
         """Complete explicit palette applied in BOTH branches (V1/V2):
         every widget class is configured every time, so dark is
@@ -3591,8 +3603,8 @@ class App(tk.Tk if tk is not None else object):
                     ("*Menu.activeForeground", c["selected_fg"])):
                 try:
                     self.option_add(pattern, value)
-                except Exception:
-                    pass
+                except Exception as e:
+                    self._log_theme_error("option_add", e)
             for menu in (getattr(self, "_menubar", None),
                          getattr(self, "_help_menu", None)):
                 if menu is not None:
@@ -3601,13 +3613,13 @@ class App(tk.Tk if tk is not None else object):
                                        foreground=c["fg"],
                                        activebackground=c["selected"],
                                        activeforeground=c["selected_fg"])
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        self._log_theme_error("menu", e)
             for canvas in getattr(self, "_canvases", []):
                 try:
                     canvas.configure(background=c["bg"])
-                except Exception:
-                    pass
+                except Exception as e:
+                    self._log_theme_error("canvas", e)
             # Drop widgets from destroyed dialogs (v1.7 D): the
             # lists used to grow forever as dialogs opened/closed.
             self._text_widgets = [
@@ -3620,8 +3632,8 @@ class App(tk.Tk if tk is not None else object):
                 self._apply_theme_to_text(w)
             for tree in self._trees:
                 self._apply_theme_to_tree(tree)
-        except Exception:
-            pass
+        except Exception as e:
+            self._log_theme_error("apply", e)
 
     def _set_icon(self):
         """Draw a simple envelope icon with stdlib PhotoImage (V13)."""
@@ -3635,8 +3647,8 @@ class App(tk.Tk if tk is not None else object):
                 img.put(accent, to=(27 - i, 9 + i // 2, 28 - i, 10 + i // 2))
             self._icon = img
             self.iconphoto(True, img)
-        except Exception:
-            pass
+        except Exception as e:
+            self._log_theme_error("icon", e)
 
     def _apply_theme_to_text(self, widget):
         """Lightweight per-widget theme (v1.7 D): _register_text
@@ -6344,7 +6356,11 @@ class App(tk.Tk if tk is not None else object):
                 return False
             self._say(summary)
             messagebox.showinfo(APP_NAME, summary)
-            return True
+            # v1.9: a manual dry-run starts no worker, so it must
+            # return False — the docstring promises True iff the
+            # worker started (the auto dry-run branch already
+            # returned False).
+            return False
         # --- resume decision (still no mutation until chosen) ---
         already = prog.get("sent_emails", []) if prog else []
         failed_before = prog.get("failed_emails", []) if prog else []

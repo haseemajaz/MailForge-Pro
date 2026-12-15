@@ -88,6 +88,20 @@ assert "a@example.com" in (app._progress("camp1") or {}).get(
 # v1.9 H1: a stale auto-resume for a campaign that is not in the
 # (swapped) store must be dropped on the next schedule tick —
 # never fall through to auto-sending whatever is in the form.
+# _reset_store() above wiped the seeded data, so re-seed server /
+# list / template: with no capacity the resume branch never runs
+# at all, and the dry-run below needs a list and a template.
+app.store.data["servers"] = [dict(
+    id="s1", name="Test", host="smtp.example.com", port=587,
+    username="a@example.com", from_email="a@example.com",
+    provider="Gmail (free)", daily_limit=100, active=True)]
+app.store.data["lists"] = [dict(
+    id="l1", name="Friends",
+    contacts=[dict(email="a@example.com", name="A")])]
+app.store.data["templates"] = [dict(
+    id="t1", name="Hello", subject="Hi {name}", body="Hello {name}",
+    format="Plain text")]
+app.refresh_all(); app.update()
 app._auto_resume_campaign = "Ghost"
 app._auto_resume_retry_after = 0
 app._schedule_check()
@@ -96,6 +110,22 @@ assert app._auto_resume_campaign == "", \
     "stale auto-resume survived store swap"
 assert not app.send_state.get("running"), \
     "stale auto-resume started a send"
+
+# v1.9: a manual dry-run starts no worker, so _start_send must
+# return False for it (its docstring promises True iff the worker
+# started). Dialogs are stubbed so nothing blocks headlessly.
+mf.messagebox.showinfo = lambda *a, **k: None
+mf.messagebox.askyesno = lambda *a, **k: True
+# Any other modal (e.g. showerror from _send_problem) would block
+# forever headlessly — stub those too.
+mf.messagebox.showerror = lambda *a, **k: None
+mf.messagebox.showwarning = lambda *a, **k: None
+app.camp_list.set("Friends")
+app.camp_tpl.set("Hello")
+app.camp_dry_run_var.set(True)
+assert app._start_send() is False, "manual dry-run returned True"
+assert not app.send_state.get("running"), "dry-run started a worker"
+app.camp_dry_run_var.set(False)
 
 app.destroy()
 print("GUI smoke OK: 9 tabs cycled, theme toggled, dialogs opened, "

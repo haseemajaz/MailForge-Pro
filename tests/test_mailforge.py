@@ -1839,6 +1839,20 @@ class TestBundleB19(TempStoreCase):
         self.assertIn("first-fit", summary.lower())
 
 
+class TestBundleC19(TempStoreCase):
+    """v1.9 Bundle C: theme failures are logged, not swallowed
+    (M3); a manual dry-run returns False (no worker started) —
+    the latter is covered in tests/gui_smoke.py, where a real
+    window exists."""
+
+    def test_theme_failure_is_logged_not_swallowed(self):  # M3
+        app = mf.App.__new__(mf.App)
+        with self.assertLogs("mailforge", level="WARNING") as cm:
+            app._log_theme_error("apply", RuntimeError("boom"))
+        self.assertTrue(any("Theme apply failed" in m
+                            for m in cm.output), cm.output)
+
+
 class TestBundleB18(TempStoreCase):
     """v1.8 Bundle B: dry-run recipient dedup (M1), refused CC/BCC
     auto-suppress (M2), recipient-count cap fallbacks (M5)."""
