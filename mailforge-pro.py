@@ -891,8 +891,13 @@ class Store:
                     try:
                         import shutil
                         shutil.copyfile(DATA_FILE, bak)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        # v2.1 L2: a failed safety backup used to
+                        # pass silently — the save still proceeds,
+                        # but the .bak safety net is gone, so say so.
+                        logger.warning(
+                            "Could not back up data file before "
+                            "save: %s", e)
                 os.replace(tmp, DATA_FILE)
                 try:
                     if os.name != "nt":
@@ -1181,6 +1186,17 @@ class SendPhaseDisconnectError(smtplib.SMTPServerDisconnected):
     def __init__(self, original):
         super().__init__(str(original))
         self.original = original
+
+
+def _uncertain_error_text(err):
+    """Friendly error text with the delivery-uncertain note when
+    the failure is a send-phase disconnect (v2.1 M1/L3): the
+    server may already have accepted the message, so a retry
+    could duplicate it. Any other error is unchanged."""
+    msg = _friendly_error(err)
+    if isinstance(err, SendPhaseDisconnectError):
+        return f"{msg} ({UNCERTAIN_DELIVERY_NOTE})"
+    return msg
 
 
 def send_message_checked(conn, msg):
@@ -3241,11 +3257,17 @@ class App(tk.Tk if tk is not None else object):
         # Time-based flush even between sends (v1.5 A): pending
         # log/progress reaches disk within ~5s, not only every
         # 20 rows or at campaign end.
+        # v2.1 L2: a failed flush used to die silently AND stop
+        # the loop — log it and re-arm anyway, so the next tick
+        # retries instead of losing saves for the session.
         try:
             self._flush_save()
+        except Exception:
+            logger.exception("Periodic flush failed")
+        try:
             self.after(5000, self._periodic_flush)
         except Exception:
-            pass
+            logger.exception("Periodic flush re-arm failed")
 
     def _set_schedule_notice(self, text):
         """Persistent dashboard notice for scheduled/auto sends
@@ -3256,13 +3278,15 @@ class App(tk.Tk if tk is not None else object):
         if label is not None:
             try:
                 label.config(text=text)
-            except Exception:
-                pass
+            except Exception as e:
+                # v2.1 L2: a notice that cannot be shown is a lost
+                # warning — log it instead of swallowing it.
+                logger.warning("Schedule notice label update failed: %s", e)
         if self.__dict__.get("send_log") is not None:
             try:
                 self._say(text)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning("Schedule notice could not be shown: %s", e)
 
     def _schedule_check(self):
         """Fire due scheduled campaigns while the app is open;
@@ -3405,7 +3429,9 @@ class App(tk.Tk if tk is not None else object):
         try:
             self.after(30000, self._schedule_check)
         except Exception:
-            pass
+            # v2.1 L2: a failed re-arm silently kills the
+            # scheduler for the session — log it.
+            logger.exception("Schedule check re-arm failed")
 
     def _on_close(self):
         # T4: never lose log/cap/progress by closing mid-campaign.
@@ -4589,11 +4615,14 @@ class App(tk.Tk if tk is not None else object):
                     APP_NAME, f"Test email sent to {to}."))
             except Exception as e:
                 record_server_health(s, False, _friendly_error(e))
+                # v2.1 L3: a send-phase disconnect is ambiguous
+                # even for a test email — say so, so a manual
+                # resend does not silently duplicate it.
                 self._log(s, contact["email"], tpl["subject"], "failed",
-                          _friendly_error(e), campaign="(test email)",
+                          _uncertain_error_text(e), campaign="(test email)",
                           campaign_id="test-email")
                 self._flush_save(force=True)
-                msg = _friendly_error(e)
+                msg = _uncertain_error_text(e)
                 self.after(0, lambda msg=msg, e=e: messagebox.showerror(
                     APP_NAME, f"Send failed:\n{msg}\n\nDetails: {e}"))
         self._start_aux(work)
@@ -5900,8 +5929,11 @@ class App(tk.Tk if tk is not None else object):
                 except Exception as e:
                     record_server_health(server, False,
                                          _friendly_error(e))
+                    # v2.1 L3: same delivery-uncertain wording as
+                    # a campaign send — a seed resend can duplicate
+                    # to the user's own seed address too.
                     self._log(server, seed, tpl.get("subject", ""),
-                              "failed", _friendly_error(e),
+                              "failed", _uncertain_error_text(e),
                               campaign="(seed test)",
                               campaign_id="seed-test",
                               template=tpl.get("name", ""),
@@ -6144,6 +6176,11 @@ class App(tk.Tk if tk is not None else object):
                      self.camp_auto_suppress_var.get()),
             )
         except Exception:
+            # v2.1 L2: an unreadable form used to fail silently,
+            # leaving the dirty check blind (unsaved edits could
+            # then be clobbered) — log it; None still means
+            # "not dirty", as before.
+            logger.exception("Campaign form state could not be read")
             return None
 
     def _snapshot_form(self):
@@ -6887,7 +6924,7 @@ class App(tk.Tk if tk is not None else object):
                     uncertain = isinstance(exc, SendPhaseDisconnectError)
                     self._mark_progress_failed(
                         camp_name, email, uncertain=uncertain)
-                    log_err = (f"{err} ({UNCERTAIN_DELIVERY_NOTE})"
+                    log_err = (_uncertain_error_text(exc)
                                if uncertain else err)
                     self._log(server, email, eff_tpl.get("subject", ""),
                               "failed", log_err,

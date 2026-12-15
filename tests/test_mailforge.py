@@ -2430,5 +2430,103 @@ class TestBundleA21(TempStoreCase):
         self.assertEqual(prog["uncertain_emails"], ["u@example.com"])
 
 
+class TestBundleB21(TempStoreCase):
+    """v2.1 Bundle B: L2 user-visible swallow sweep + L3
+    send_one delivery-uncertain wording. Tests first — all fail
+    on v2.0.0 + Bundle A (send_one is untagged there; the three
+    swallows are silent there)."""
+
+    def test_l3_send_one_tags_send_phase_disconnect(self):
+        class FakeConn:
+            def send_message(self, msg):
+                raise smtplib.SMTPServerDisconnected(
+                    "Connection unexpectedly closed")
+            def quit(self): pass
+            def close(self): pass
+        orig = mf.smtp_connect
+        mf.smtp_connect = lambda server: FakeConn()
+        try:
+            with self.assertRaises(mf.SendPhaseDisconnectError):
+                mf.send_one(srv_dict("a", "h1"),
+                            dict(email="me@example.com", name="Me"),
+                            dict(name="T", subject="Hi", body="B",
+                                 format="Plain text"))
+        finally:
+            mf.smtp_connect = orig
+
+    def test_l3_send_one_connect_disconnect_stays_untagged(self):
+        orig = mf.smtp_connect
+        mf.smtp_connect = lambda server: (_ for _ in ()).throw(
+            smtplib.SMTPServerDisconnected("dropped during connect"))
+        try:
+            with self.assertRaises(smtplib.SMTPServerDisconnected) as cm:
+                mf.send_one(srv_dict("a", "h1"),
+                            dict(email="me@example.com", name="Me"),
+                            dict(name="T", subject="Hi", body="B",
+                                 format="Plain text"))
+            self.assertNotIsInstance(cm.exception,
+                                     mf.SendPhaseDisconnectError)
+        finally:
+            mf.smtp_connect = orig
+
+    def test_l3_uncertain_error_text(self):
+        plain = mf._uncertain_error_text(
+            smtplib.SMTPServerDisconnected("dropped"))
+        self.assertNotIn("delivery uncertain", plain)
+        tagged = mf._uncertain_error_text(mf.SendPhaseDisconnectError(
+            smtplib.SMTPServerDisconnected("dropped after send")))
+        self.assertIn("delivery uncertain", tagged)
+        self.assertIn("check before retrying", tagged)
+
+    def test_l2_periodic_flush_failure_is_logged(self):
+        app = mf.App.__new__(mf.App)
+        app.after = lambda ms, fn=None: None
+        def boom(): raise RuntimeError("disk full")
+        app._flush_save = boom
+        with self.assertLogs("mailforge", level="ERROR") as cm:
+            app._periodic_flush()
+        self.assertTrue(any("Periodic flush failed" in m
+                            for m in cm.output), cm.output)
+
+    def test_l2_schedule_notice_failure_is_logged(self):
+        app = mf.App.__new__(mf.App)
+        class BrokenLabel:
+            def config(self, **kw):
+                raise RuntimeError("widget destroyed")
+        app.__dict__["dash_notice"] = BrokenLabel()
+        with self.assertLogs("mailforge", level="WARNING") as cm:
+            app._set_schedule_notice("hello")
+        self.assertTrue(any("Schedule notice" in m
+                            for m in cm.output), cm.output)
+
+    def test_l2_schedule_rearm_failure_is_logged(self):
+        app = mf.App.__new__(mf.App)
+        app.store = mf.Store()
+        app.store.data["campaigns"] = []
+        app.send_state = dict(running=False, paused=False, stop=False)
+        app._aux_running = lambda: False
+        app._auto_resume_campaign = ""
+        def boom_after(ms, fn=None):
+            raise RuntimeError("tk gone")
+        app.after = boom_after
+        app._schedule_declined = set()
+        app._schedule_retry_after = {}
+        app._set_schedule_notice = lambda text: None
+        with self.assertLogs("mailforge", level="ERROR") as cm:
+            app._schedule_check()
+        self.assertTrue(any("re-arm" in m for m in cm.output), cm.output)
+
+    def test_l2_form_state_failure_is_logged(self):
+        app = mf.App.__new__(mf.App)
+        class BrokenWidget:
+            def get(self):
+                raise RuntimeError("widget destroyed")
+        app.camp_name = BrokenWidget()
+        with self.assertLogs("mailforge", level="ERROR") as cm:
+            self.assertIsNone(app._form_state())
+        self.assertTrue(any("form state" in m.lower()
+                            for m in cm.output), cm.output)
+
+
 if __name__ == "__main__":
     unittest.main()
