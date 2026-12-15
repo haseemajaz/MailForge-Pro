@@ -1,0 +1,113 @@
+MailForge Pro - Changelog
+Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
+==========================================================
+
+v2.0.0 (2026-12-15) - name-collision identity, phase-tagged
+retry, schedule-check logging, dry-run legacy dedup, bounded
+theme logging
+----------------------------------------------------------------
+Implemented from the v2.0 improvement audit (A -> B -> C -> D).
+121 unit tests + ruff (bug-catching subsets) + GUI smoke with
+tab/dialog assertions (Ubuntu xvfb and Windows) in CI on
+Ubuntu/Windows/macOS x Python 3.9/3.12/3.13/3.14, now also on
+tag pushes. Data schema stays v3; v1.9 data loads unchanged.
+The feature surface is CONVERGED again after v2.0 (fourth
+confirmation): future cycles only on user demand,
+provider-limit changes, or Windows-acceptance findings. This
+is a small integrity patch (roughly half the size of v1.9),
+not a feature cycle. No High was found in the v2.0 audit.
+
+A. CORRECTNESS - IDENTITY & RETRY
+- M1: saving a campaign from a fresh form (nothing loaded)
+  under a name that already exists used to silently overwrite
+  that campaign in place — list, template, schedule and delay
+  replaced with no warning — and a fresh send under the
+  colliding name inherited the other campaign's already-sent
+  set, silently skipping recipients. _save_campaign now
+  uniquifies on collision when nothing is loaded (the new
+  campaign is saved as "Name (2)", like clone/rename), and
+  _start_send no longer resolves progress by name when no
+  campaign is loaded or scheduled: a fresh send starts fresh
+  with a new id. The legacy name-keyed progress lookup is kept
+  only for progress entries that genuinely have no campaign id
+  (pre-id data). The loaded-campaign save path still updates
+  in place, including a rename-via-save that collides with
+  another campaign (uniquified, never overwriting it).
+  Tests: colliding fresh save creates a second campaign and
+  leaves the first untouched; colliding fresh send mails
+  everyone; loaded save still updates in place.
+- M2: send_with_retry_ex retried disconnects from
+  send_message itself, but a disconnect raised there is
+  ambiguous — the server may have accepted the message and
+  then dropped the connection before the 250 reply, so the
+  retry re-sent the same message to every recipient. A new
+  SendPhaseDisconnectError tags the phase: send_via_cached
+  raises it for disconnects from send_message, and the retry
+  loop returns at once with no retry. A disconnect during
+  connect/login is still a ConnectPhaseError and still retries
+  (and fails over), as before. The worker already does the
+  right thing with a non-retried send-phase failure: it is not
+  a pre-send error, so there is no failover to another server
+  and the recipient is marked failed, never silently
+  duplicated. The old T9 test ("retry reconnects after
+  disconnect") was updated to the new semantics: it now
+  asserts exactly one send attempt for a send-phase
+  disconnect, and the connect-phase retry is covered by its
+  own test.
+
+B. HONESTY & HYGIENE
+- L2: the dry-run legacy path (no simulation) computed
+  recipients as len(sendable) x (1 + |CC/BCC|), double-counting
+  a CC equal to the To. It now dedupes per contact, like the
+  simulator: a CC of the To is one recipient, not two.
+- L3: migrate_counter_key already invalidated _today_cache
+  (it clears the whole cache on every host/username edit) —
+  the audit's claim that it did not was checked against the
+  code and is wrong. A regression test now pins the behaviour
+  (A -> B -> A edit in one day keeps the true sent-today
+  count); no code change was needed.
+- L4: _schedule_check used to swallow every exception in its
+  30-second tick (bare except: pass), so a failure was
+  invisible even though the tick self-healed on the next pass.
+  It now logs the failure (logger.exception, traceback
+  included); ticks continue as before.
+- prune_old_counts was probed, not assumed: it is already
+  wired into the startup path (called on load, failures
+  surfaced as a load warning), so no change was needed.
+
+C. VISUAL & POLISH
+- L1: _apply_theme_to_text / _apply_theme_to_tree still had
+  bare except: pass — a broken per-widget theme was invisible.
+  Failures are now logged, bounded to the first failure per
+  widget class per session (one line per class, not one per
+  widget), via _log_theme_error_once. One honest fix along the
+  way: the new helper reads self.__dict__ instead of getattr,
+  because App inherits Tk, whose __getattr__ delegates unknown
+  attributes to self.tk and raises instead of returning a
+  default.
+- screenshot.png was re-read, not refreshed: no v2.0 change
+  touches the UI, and the v1.9 capture (9 tabs x light/dark at
+  900x600) shows no visual drift. Pre-existing only: the
+  Limits and SMTP tables still scroll horizontally at 900x600.
+- L6 correction: the v1.9.0 release notes said the draft-only
+  release guard "was NOT exercised in this cycle". That was
+  true when written and is false now — the v1.8.0 release
+  workflow was re-run after publishing and no-opped with
+  "Release v1.8.0 is already published — leaving it
+  published" (verified independently via the GitHub API).
+  The record is corrected here; the published v1.9.0 release
+  notes themselves can only be edited in the browser.
+
+D. 2.0.0 CUT
+- Version 2.0.0 everywhere, deterministic zip from the single
+  packaging script (tools/package_release.py), tag-triggered CI
+  + draft release workflow unchanged.
+
+Deliberately NOT built (see the v2.0 audit for the reasons):
+IMAP bounce/unsubscribe processing, multi-language UI, DNS
+auto-verification, open/click tracking (never), multi-campaign
+queue, HTML editor, update checker, CLI mode, ruff style sweep.
+
+Still unverified on a real Windows PC: live SMTP send and the
+Windows DPAPI password round-trip (WINDOWS-ACCEPTANCE.md).
+That remains the highest-value remaining item.
