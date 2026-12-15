@@ -1161,6 +1161,22 @@ class ConnectPhaseError(Exception):
         self.original = original
 
 
+class SendPhaseDisconnectError(smtplib.SMTPServerDisconnected):
+    """A disconnect raised by send_message itself (v2.0 M2): the
+    server may already have accepted the message and then dropped
+    the connection before the 250 reply, so this must never be
+    retried or failed over — retrying could duplicate the message
+    to every recipient. Carries the original exception in
+    .original. Subclassing SMTPServerDisconnected keeps the
+    friendly error text and the server-level classification, while
+    is_pre_send_error stays False (nothing was certainly
+    pre-send), so the worker marks the recipient failed instead
+    of trying another server."""
+    def __init__(self, original):
+        super().__init__(str(original))
+        self.original = original
+
+
 def send_message_checked(conn, msg):
     """Send one message, returning the refused-recipients dict
     smtplib returns ({address: (code, response)}). An empty dict
@@ -1198,9 +1214,15 @@ def send_via_cached(server, contact, template, conns, reply_to=None, **message_k
         raise LocalBuildError(e) from e
     try:
         refused = send_message_checked(conn, msg)
-    except Exception:
+    except Exception as e:
         _close_conn(conn)
         conns.pop(key, None)
+        if _is_disconnect_error(e):
+            # v2.0 M2: tag the phase — a disconnect from
+            # send_message is ambiguous (the server may already
+            # have accepted the message), so the retry loop must
+            # not retry it.
+            raise SendPhaseDisconnectError(e) from e
         raise
     return True, "", refused
 
@@ -1299,6 +1321,12 @@ def send_with_retry_ex(server, contact, template, conns,
                     return (False, last_err + " (stopped during retry wait)",
                             attempt, cpe, {})
                 time.sleep(0.2)
+        except SendPhaseDisconnectError as spe:
+            # v2.0 M2: the disconnect came from send_message
+            # itself — the server may already have accepted the
+            # message, so retrying could duplicate it to every
+            # recipient. Return at once, never retry.
+            return False, _friendly_error(spe.original), attempt, spe, {}
         except Exception as e:
             last_err, last_exc = _friendly_error(e), e
             if attempt >= max_attempts or not _is_transient_error(e) \
@@ -5968,9 +5996,30 @@ class App(tk.Tk if tk is not None else object):
             existing = next(
                 (c for c in self.store.data["campaigns"]
                  if c.get("id") == loaded_id), None)
-        if existing is None:
-            existing = next((c for c in self.store.data["campaigns"]
-                             if c["name"] == name), None)
+            if existing is None:
+                # Loaded campaign is gone (deleted / restored
+                # away): fall back to the name only because names
+                # are unique on load, so a match is the same
+                # campaign, not a different one.
+                existing = next((c for c in self.store.data["campaigns"]
+                                 if c["name"] == name), None)
+        if existing is not None:
+            # Saving a loaded campaign under an edited name that
+            # collides with another campaign must not overwrite
+            # that one either — uniquify, like rename/clone.
+            if name != existing["name"] and any(
+                    c["name"] == name
+                    for c in self.store.data["campaigns"]
+                    if c is not existing):
+                name = unique_name(
+                    name, [c["name"] for c in self.store.data["campaigns"]])
+        else:
+            # v2.0 M1: fresh form (nothing loaded) — a colliding
+            # name gets a " (2)" suffix instead of silently
+            # overwriting the campaign that already has the name
+            # (and inheriting its resume state on the next send).
+            name = unique_name(
+                name, [c["name"] for c in self.store.data["campaigns"]])
         camp = dict(
             # Stable identity preserved on save (v1.6 M2); saving
             # under an edited name updates the loaded campaign
@@ -6302,9 +6351,16 @@ class App(tk.Tk if tk is not None else object):
         if loaded_id:
             saved = next((c for c in self.store.data["campaigns"]
                           if c.get("id") == loaded_id), None)
-        if saved is None:
-            saved = next((c for c in self.store.data["campaigns"]
-                          if c["name"] == camp_name), None)
+            if saved is None:
+                # Loaded campaign is gone; names are unique on
+                # load, so a name match is the same campaign.
+                saved = next((c for c in self.store.data["campaigns"]
+                              if c["name"] == camp_name), None)
+        # v2.0 M1: with no loaded/scheduled campaign there is no
+        # name fallback here — a fresh form whose name collides
+        # with a saved campaign must NOT resolve to that
+        # campaign's id (Save already uniquifies it; a send must
+        # never inherit the other campaign's resume state).
         campaign_id = saved.get("id", "") if saved else ""
         key = None
         prog = None
@@ -6324,6 +6380,14 @@ class App(tk.Tk if tk is not None else object):
                         "", lst["name"]) and legacy.get("template", "") in (
                         "", tpl["name"]):
                     prog, legacy_key = legacy, camp_name
+            if not loaded_id and prog is not None \
+                    and prog.get("campaign_id"):
+                # v2.0 M1: fresh form — this progress belongs to a
+                # saved campaign (same name/list/template), not to
+                # this new send. Drop it and start fresh with a
+                # new id; only progress entries that genuinely
+                # have no campaign id (pre-id legacy) are kept.
+                prog, legacy_key = None, None
             if not campaign_id:
                 campaign_id = (prog.get("campaign_id")
                                if prog else None) or new_id("c")

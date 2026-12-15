@@ -151,26 +151,25 @@ class TestErrorClassification(unittest.TestCase):
         self.assertIn("App Password", mf._friendly_error(err))
         self.assertFalse(mf._is_transient_error(err))
 
-    def test_retry_reconnects_after_disconnect(self):  # T9
+    def test_send_phase_disconnect_is_not_retried(self):  # T9, v2.0 M2
+        # T9 used to expect a reconnect after a disconnect from
+        # send_message; v2.0 M2 deliberately changes that — the
+        # server may already have accepted the message, so the
+        # send is attempted exactly once and reported failed.
+        # (A disconnect during connect still retries: see
+        # TestBundleA20.test_m2_connect_phase_disconnect_still_retries.)
         calls = {"n": 0}
 
         class FakeConn:
             def send_message(self, msg):
                 calls["n"] += 1
-                if calls["n"] == 1:
-                    raise smtplib.SMTPServerDisconnected("closed")
+                raise smtplib.SMTPServerDisconnected("closed")
             def quit(self):
                 pass
             def close(self):
                 pass
 
         orig = mf.smtp_connect
-        import types as _types
-        orig_time = mf.time
-        _clock = [1000.0]
-        mf.time = _types.SimpleNamespace(
-            time=lambda: _clock[0],
-            sleep=lambda s: _clock.__setitem__(0, _clock[0] + s + 10))
         mf.smtp_connect = lambda server: FakeConn()
         try:
             ok, err, attempts = mf.send_with_retry(
@@ -180,9 +179,9 @@ class TestErrorClassification(unittest.TestCase):
                 dict(subject="Hi", body="Body", format="Plain text"), {})
         finally:
             mf.smtp_connect = orig
-            mf.time = orig_time
-        self.assertTrue(ok)
-        self.assertEqual(attempts, 2)
+        self.assertFalse(ok)
+        self.assertEqual(attempts, 1)
+        self.assertEqual(calls["n"], 1)
 
 
 class TestCapacityPlan(unittest.TestCase):
@@ -2027,6 +2026,162 @@ class TestBundleC18(TempStoreCase):
             self.assertNotIn(
                 f"mailforge_data.json.before-restore-2026010{i}-000000",
                 remaining)
+
+
+class TestBundleA20(TempStoreCase):
+    """v2.0 Bundle A: name-collision identity (M1), phase-tagged
+    retry (M2). Tests first — these fail on v1.9.0."""
+
+    def _var(self, value=""):
+        class Var:
+            def __init__(self, v=""): self.v = v
+            def get(self): return self.v
+            def set(self, v): self.v = v
+            def insert(self, i, v): self.v = v
+            def delete(self, a, b): self.v = ""
+        return Var(value)
+
+    def _save_app(self, camp_name, campaigns, loaded_id=""):
+        app = make_worker_app()
+        app.send_state = dict(running=False, paused=False, stop=False)
+        app._loaded_campaign_id = loaded_id
+        app.store.data["campaigns"] = campaigns
+        app.camp_name = self._var(camp_name)
+        app.camp_reply = self._var("")
+        app.camp_attachments = self._var("")
+        app._campaign_inputs = lambda: (
+            dict(name="L", id="l1",
+                 contacts=[dict(email="x@example.com")]),
+            dict(name="T", id="t1", subject="Hi", body="B"), 0)
+        app._campaign_numbers = lambda: (0, 50, 0.0)
+        app._campaign_options = lambda: dict(
+            attachments=[], cc_text="", bcc_text="")
+        return app
+
+    def test_m1_fresh_save_under_existing_name_creates_copy(self):
+        app = self._save_app("C", [dict(
+            id="c1", name="C", list="L", template="T",
+            list_id="l1", template_id="t1", delay=0)])
+        orig_info = mf.messagebox.showinfo
+        mf.messagebox.showinfo = lambda *a, **k: None
+        try:
+            app._save_campaign()
+        finally:
+            mf.messagebox.showinfo = orig_info
+        camps = app.store.data["campaigns"]
+        self.assertEqual(len(camps), 2)
+        orig = next(c for c in camps if c["id"] == "c1")
+        self.assertEqual(orig["list"], "L")  # untouched
+        self.assertEqual(orig["template"], "T")
+        new = next(c for c in camps if c["id"] != "c1")
+        self.assertEqual(new["name"], "C (2)")
+        self.assertEqual(app._loaded_campaign_id, new["id"])
+
+    def test_m1_loaded_save_still_updates_in_place(self):
+        app = self._save_app("C2", [dict(
+            id="c1", name="C", list="L", template="T",
+            list_id="l1", template_id="t1", delay=0)],
+            loaded_id="c1")
+        orig_info = mf.messagebox.showinfo
+        mf.messagebox.showinfo = lambda *a, **k: None
+        try:
+            app._save_campaign()
+        finally:
+            mf.messagebox.showinfo = orig_info
+        camps = app.store.data["campaigns"]
+        self.assertEqual(len(camps), 1)
+        self.assertEqual(camps[0]["id"], "c1")
+        self.assertEqual(camps[0]["name"], "C2")
+
+    def test_m1_fresh_send_under_existing_name_skips_nobody(self):
+        app = make_worker_app()
+        app.send_state = dict(running=False, paused=False, stop=False)
+        app._loaded_campaign_id = ""  # fresh form, nothing loaded
+        app.store.data["campaigns"] = [dict(
+            id="c1", name="C", list="L", template="T")]
+        # The other campaign already mailed x@ — a fresh send
+        # under the same name must NOT inherit that skip.
+        app.store.data["campaign_progress"]["id:c1"] = dict(
+            sent_emails=["x@example.com"], failed_emails=[],
+            list="L", template="T", campaign_id="c1")
+        app.camp_name = self._var("C")
+        app.camp_reply = self._var("")
+        contacts = [dict(email="x@example.com"),
+                    dict(email="y@example.com")]
+        app._campaign_inputs = lambda: (
+            dict(name="L", id="l1", contacts=contacts),
+            dict(name="T", id="t1", subject="Hi", body="B"), 0)
+        app._campaign_numbers = lambda quiet=False: (0, 50, 0.0)
+        app._campaign_options = lambda quiet=False: dict(
+            footer="", domain_delay=0, cc=[], bcc=[], dry_run=False,
+            auto_suppress=False, subject_b="", ab_enabled=False,
+            attachments=[], schedule_at="", window_start="",
+            window_end="", auto_resume=False)
+        app._preflight = lambda quiet=False: []
+        app._update_button_states = lambda: None
+        app.store.data["servers"] = [srv_dict("a", "h1")]
+        sent = []
+        class FakeConn:
+            def send_message(self, msg):
+                sent.append(msg["To"]); return {}
+            def quit(self): pass
+            def close(self): pass
+        orig = mf.smtp_connect
+        mf.smtp_connect = lambda server: FakeConn()
+        try:
+            self.assertTrue(app._start_send(auto=True))
+            app.send_thread.join(timeout=10)
+        finally:
+            mf.smtp_connect = orig
+        self.assertFalse(app.send_thread.is_alive())
+        self.assertEqual(sorted(sent),
+                         ["x@example.com", "y@example.com"])
+        # The other campaign's progress is untouched.
+        self.assertEqual(
+            app.store.data["campaign_progress"]["id:c1"]["sent_emails"],
+            ["x@example.com"])
+
+    def test_m2_send_phase_disconnect_is_never_retried(self):
+        sent = []
+        class FakeConn:
+            def send_message(self, msg):
+                sent.append(msg)
+                raise smtplib.SMTPServerDisconnected(
+                    "Connection unexpectedly closed")
+            def quit(self): pass
+            def close(self): pass
+        orig = mf.smtp_connect
+        mf.smtp_connect = lambda server: FakeConn()
+        try:
+            ok, err, attempts, exc, refused = mf.send_with_retry_ex(
+                srv_dict("a", "h1"), dict(email="x@example.com"),
+                dict(name="T", subject="Hi", body="B",
+                     format="Plain text"), {})
+        finally:
+            mf.smtp_connect = orig
+        self.assertEqual(len(sent), 1)  # accepted-or-not: no re-send
+        self.assertFalse(ok)
+        self.assertEqual(attempts, 1)
+        self.assertIsInstance(exc, mf.SendPhaseDisconnectError)
+
+    def test_m2_connect_phase_disconnect_still_retries(self):
+        calls = []
+        def flaky(server):
+            calls.append(1)
+            raise smtplib.SMTPServerDisconnected(
+                "dropped during connect")
+        orig = mf.smtp_connect
+        mf.smtp_connect = flaky
+        try:
+            ok, err, attempts, exc, refused = mf.send_with_retry_ex(
+                srv_dict("a", "h1"), dict(email="x@example.com"),
+                dict(name="T", subject="Hi", body="B",
+                     format="Plain text"), {}, max_attempts=2)
+        finally:
+            mf.smtp_connect = orig
+        self.assertFalse(ok)
+        self.assertEqual(attempts, 2)
+        self.assertEqual(len(calls), 2)
 
 
 if __name__ == "__main__":
