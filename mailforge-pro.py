@@ -4015,12 +4015,18 @@ class App(tk.Tk if tk is not None else object):
         widget.bind("<Leave>", hide, add="+")
         return widget
 
-    def _bind_notes_tooltip(self, tree):
-        """Hover tooltip for the Limits Notes column (v2.2 C):
-        Treeview clips long text inside its cell and cannot
-        wrap, so the full note is shown on hover (and on
-        selection) when it is too long to fit the cell — the
-        table itself stays narrow enough for 900x600."""
+    def _bind_cell_tooltip(self, tree, column="#5", key="notes"):
+        """Hover tooltip for a clipped Treeview cell (v2.2 C, v2.3 L3):
+        Treeview clips long text inside its cell and cannot wrap,
+        so the full text is shown on hover (and on selection) when
+        it is actually too long to fit the cell — the threshold is
+        the column's live width (cell_text_fits), not a fixed char
+        count, so the stretched Notes column (~390 px at 900x600)
+        and the narrow SMTP Host column (120 px) both behave.
+        The table itself stays narrow enough for 900x600.
+        v2.3 L3: the tip hides on tab change / focus-out, and the
+        bottom-edge clamp uses the tip's real height after packing,
+        so a very long note cannot run past the screen edge."""
         tip = {"win": None, "row": None}
         def hide(_event=None):
             if tip["win"] is not None:
@@ -4029,23 +4035,26 @@ class App(tk.Tk if tk is not None else object):
             tip["row"] = None
         def show_at(text, x, y):
             hide()
-            # v2.2 C: keep the tip on-screen — near the right
-            # edge it would otherwise run past the window.
-            x = min(x, tree.winfo_screenwidth() - 440)
-            y = min(y, tree.winfo_screenheight() - 100)
             win = tk.Toplevel(tree)
             win.wm_overrideredirect(True)
-            win.wm_geometry(f"+{x}+{y}")
             ttk.Label(win, text=text, padding=6, relief="solid",
                       borderwidth=1, wraplength=420).pack()
+            # Measure the real tip, then clamp it on-screen.
+            win.update_idletasks()
+            w = win.winfo_reqwidth()
+            h = win.winfo_reqheight()
+            x = max(0, min(x, tree.winfo_screenwidth() - w - 4))
+            y = max(0, min(y, tree.winfo_screenheight() - h - 4))
+            win.wm_geometry(f"+{x}+{y}")
             tip["win"] = win
         def show(event):
             row = tree.identify_row(event.y)
-            if tree.identify_column(event.x) != "#5" or not row:
+            if tree.identify_column(event.x) != column or not row:
                 hide()
                 return
-            text = tree.set(row, "notes")
-            if not text or len(text) <= 45:
+            text = tree.set(row, key)
+            if not text or cell_text_fits(
+                    text, tree.column(column, "width")):
                 hide()
                 return
             if tip["row"] == row and tip["win"] is not None:
@@ -4057,11 +4066,12 @@ class App(tk.Tk if tk is not None else object):
             if not sel:
                 hide()
                 return
-            text = tree.set(sel[0], "notes")
-            if not text or len(text) <= 45:
+            text = tree.set(sel[0], key)
+            if not text or cell_text_fits(
+                    text, tree.column(column, "width")):
                 hide()
                 return
-            box = tree.bbox(sel[0], "#5")
+            box = tree.bbox(sel[0], column)
             if not box:
                 hide()
                 return
@@ -4072,6 +4082,11 @@ class App(tk.Tk if tk is not None else object):
         tree.bind("<Leave>", hide, add="+")
         tree.bind("<ButtonPress>", hide, add="+")
         tree.bind("<<TreeviewSelect>>", show_selected, add="+")
+        # v2.3 L3: a floating tip must not linger over the next
+        # tab, or over the window after focus leaves it.
+        if hasattr(self, "nb"):
+            self.nb.bind("<<NotebookTabChanged>>", hide, add="+")
+        tree.winfo_toplevel().bind("<FocusOut>", hide, add="+")
         return tree
 
     def _setup_dialog(self, dlg, focus=None, on_save=None):
@@ -4555,6 +4570,10 @@ class App(tk.Tk if tk is not None else object):
         frame.pack(fill="both", expand=True)
         self.srv_tree.bind("<<TreeviewSelect>>",
                            lambda e: self._update_button_states())
+        # v2.3 L3: the Host column (120 px) clips long hostnames
+        # with no tooltip — same hover/selection helper as the
+        # Limits Notes column, width-aware.
+        self._bind_cell_tooltip(self.srv_tree, "#2", "host")
         self.srv_empty = ttk.Label(
             self.tab_smtp, style="Muted.TLabel",
             text="No servers yet — click Add server to add your first "
@@ -7464,7 +7483,8 @@ class App(tk.Tk if tk is not None else object):
         self.limits_tree = tree
         # v2.2 C: long Notes text is clipped in its cell —
         # show the full text as a hover/selection tooltip.
-        self._bind_notes_tooltip(tree)
+        # v2.3 L3: same helper, width-aware threshold.
+        self._bind_cell_tooltip(tree, "#5", "notes")
         for i, p in enumerate(PROVIDERS):
             tree.insert("", "end", tags=("odd" if i % 2 else "even",),
                         values=(

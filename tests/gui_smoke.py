@@ -140,6 +140,22 @@ notes = [app.limits_tree.set(i, "notes")
 assert any(len(n) > 45 for n in notes), \
     "no long Notes text for the tooltip to reveal"
 
+# v2.3 B: uncertain log rows get their own amber tag, not the
+# plain red "failed" tag — the theme must configure it.
+assert "foreground" in app.log_tree.tag_configure("uncertain"), \
+    "no 'uncertain' log-row tag configured"
+
+# v2.3 C: the SMTP Host column (120 px) clips long hostnames,
+# so it gets the same hover/selection tooltip as Notes.
+assert app.srv_tree.bind("<Motion>"), \
+    "no hover tooltip bound on the SMTP tree"
+assert app.srv_tree.bind("<<TreeviewSelect>>"), \
+    "no selection tooltip bound on the SMTP tree"
+hosts = [app.srv_tree.set(i, "host")
+         for i in app.srv_tree.get_children("")]
+assert hosts and len(hosts[0]) > 17, \
+    "no long Host text for the tooltip to reveal"
+
 app.destroy()
 print("GUI smoke OK: 9 tabs cycled, theme toggled, dialogs opened, "
       "sort stable, trees populated, store swap clears progress cache")
