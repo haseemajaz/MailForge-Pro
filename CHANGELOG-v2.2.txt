@@ -1,0 +1,101 @@
+MailForge Pro - Changelog
+Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
+==========================================================
+
+v2.2.0 (2026-12-16) - dual-list fix, uncertain tally and
+analytics, start-over re-warning, Notes tooltip
+----------------------------------------------------------------
+Implemented from the v2.2 improvement audit (A -> B -> C -> D).
+141 unit tests + ruff (bug-catching subsets) + GUI smoke with
+tab/dialog assertions (Ubuntu xvfb and Windows) in CI on
+Ubuntu/Windows/macOS x Python 3.9/3.12/3.13/3.14, now also on
+tag pushes. Data schema stays v3; v2.1 data loads unchanged
+(including a v2.1 file that already contains a dual-listed
+address — it is normalised on load, see A). The feature surface
+is CONVERGED again after v2.2 (sixth confirmation): future
+cycles only on user demand, provider-limit changes, or
+Windows-acceptance findings. This is a small patch (roughly a
+quarter of v2.1), not a feature cycle. No High and no Medium
+was found in the v2.2 audit.
+
+A. CORRECTNESS - ONE LIST PER RECIPIENT
+- L1: v2.1 M1 kept the uncertain set correctly everywhere
+  except one asymmetric branch. A recipient that failed with
+  a certain error in run 1 and then hit a send-phase
+  disconnect on resume in run 2 ended up in BOTH failed_emails
+  and uncertain_emails, because the uncertain branch of
+  _mark_progress_failed returned early without discarding the
+  address from failed_emails. The resume prompt then
+  double-counted the address ("1 failure(s) that will be
+  retried" AND "1 delivery-uncertain") and the progress lists
+  disagreed until the next certain outcome self-healed the
+  state. No duplicate could result — the uncertain skip is
+  checked before any send attempt — so this was a prompt and
+  record honesty defect, not a wrong send. The uncertain
+  branch now discards from failed_emails (set and list) before
+  adding to uncertain_emails, mirroring the certain-failure
+  branch, and validate_data normalises a dual-listed address
+  on load (a confirmed send wins over uncertainty, and
+  uncertainty wins over a plain failure). Tests: failed-then-
+  uncertain lands in the uncertain set only; a v2.1 file with
+  a dual-listed address loads normalised; the resume prompt
+  counts the moved recipient once, under uncertain.
+
+B. HONESTY - UNCERTAIN DELIVERIES COUNTED SEPARATELY
+- L2: uncertain deliveries were counted as plain failures in
+  the run summary and in Reports analytics, even though the
+  per-row log record was honest. The worker now keeps a
+  separate uncertain_failed tally: the finish line reads
+  "Failed: N ... Uncertain (new): M" alongside the existing
+  "Uncertain (not retried)" figure, and log_analytics has an
+  Uncertain bucket (shown as a column in the Analytics
+  dialog and in the CSV export). The bucket is keyed on the
+  "delivery uncertain" note text — the stored log row keeps
+  status "failed", so analytics history and older exports
+  keep their meaning. A run that creates new uncertain
+  failures is not "completed" either, so progress (the only
+  record of the uncertainty) is kept, not wiped. Tests: a
+  fake connection that disconnects after sending produces
+  "Failed: 0 ... Uncertain (new): 1" with progress kept, and
+  analytics shows the recipient under Uncertain, not Failed.
+- L3: answering "No" to the resume prompt ("start over")
+  cleared progress including the uncertain recipients, and
+  the fresh run re-mailed them without a further word. The
+  prompt did already list the uncertain count, so this was an
+  informed choice — but one explicit line closes it: starting
+  over with uncertain recipients now asks a second, explicit
+  confirmation ("this will also re-mail N delivery-uncertain
+  contact(s) whose delivery may already have happened").
+  Declining cancels the send and keeps the saved progress.
+  Tests: decline-decline leaves the send unstarted and
+  progress untouched; decline-confirm mails everyone.
+
+C. VISUAL & POLISH
+- Notes tooltip on the Limits tab: long Notes text was
+  clipped inside its cell (Treeview cannot wrap), with no way
+  to read it without widening the table back past 900x600.
+  Hovering (or selecting) a row whose Notes text is longer
+  than the cell now shows the full text in a tooltip, clamped
+  so it stays on-screen near the right edge. The table itself
+  is unchanged and still fits 900x600 with no horizontal
+  scrollbar.
+- screenshot.png refreshed (Dashboard, 1024x768, light
+  theme) and all 9 tabs re-captured at 900x600 in light and
+  dark and read, plus a full-screen capture proving the
+  tooltip renders its complete text: no visual drift since
+  v2.1.
+
+D. 2.2.0 CUT
+- Version 2.2.0 everywhere, deterministic zip from the single
+  packaging script (tools/package_release.py), tag-triggered CI
+  + draft release workflow unchanged.
+
+Deliberately NOT built (see the v2.2 audit for the reasons):
+IMAP bounce/unsubscribe processing, multi-language UI, DNS
+auto-verification, open/click tracking (never), multi-campaign
+queue, HTML editor, update checker, CLI mode, ruff style sweep,
+changing the stored log status for uncertain rows.
+
+Still unverified on a real Windows PC: live SMTP send and the
+Windows DPAPI password round-trip (WINDOWS-ACCEPTANCE.md).
+That remains the highest-value remaining item.
