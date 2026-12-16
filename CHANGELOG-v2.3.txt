@@ -1,0 +1,78 @@
+MailForge Pro - Changelog
+Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
+==========================================================
+
+v2.3.0 (2026-12-16) - honest Sent % rate, amber uncertain log
+rows, tooltip follow-ups
+----------------------------------------------------------------
+Implemented from the v2.3 improvement audit (A -> B -> C -> D).
+148 unit tests + ruff (bug-catching subsets) + GUI smoke with
+tab/dialog assertions (Ubuntu xvfb and Windows) in CI on
+Ubuntu/Windows/macOS x Python 3.9/3.12/3.13/3.14, now also on
+tag pushes. Data schema stays v3; v2.2 data loads unchanged.
+The feature surface is CONVERGED again after v2.3 (seventh
+confirmation): future cycles only on user demand,
+provider-limit changes, or Windows-acceptance findings. This
+is a small patch (roughly a quarter of v2.2), not a feature
+cycle. No High and no Medium was found in the v2.3 audit.
+
+A. CORRECTNESS - THE "SENT %" RATE COUNTS UNCERTAIN
+- L1: v2.2 gave uncertain deliveries their own analytics
+  bucket, but the "Sent %" rate in the same Reports table
+  still divided by sent + failed only, so a campaign with
+  10 sent / 0 failed / 10 uncertain read "100%" sent, even
+  though half its attempted deliveries had unknown outcome.
+  The rate now divides by sent + failed + uncertain in every
+  group row (campaign, campaign x variant, template, variant,
+  server), via a new analytics_rate() helper — the
+  conservative direction, it can never inflate the rate.
+  Tests: 10/0/10 -> "50%", 10/0/0 stays "100%", empty -> "-",
+  uncertain-only -> "0%".
+
+B. HONESTY - UNCERTAIN ROWS ARE VISIBLE IN THE SEND LOG
+- L2: the log tab tagged every "failed" row red, so a user
+  scanning the log could not tell an uncertain delivery from
+  a hard failure without reading each error cell. Uncertain
+  rows now get a distinct amber "uncertain" tag — keyed on
+  the same "delivery uncertain" note substring log_analytics
+  already uses — via a new log_row_tag() helper wired into
+  _refresh_log, plus one tag_configure line in
+  _apply_theme_to_tree. The stored log row keeps status
+  "failed", so analytics history and older exports keep
+  their meaning. Tests: uncertain note -> "uncertain", plain
+  failure -> "failed", sent/skipped unchanged; GUI smoke
+  asserts the tag is configured on the log tree.
+
+C. VISUAL & POLISH
+- Tooltip follow-ups (L3): the v2.2 Notes tooltip helper is
+  generalised to _bind_cell_tooltip(tree, column, key). The
+  threshold is now the column's live width (new
+  cell_text_fits() helper) instead of a fixed 45 chars, so a
+  46-50 char note that fits the stretched Notes column no
+  longer over-triggers, while a long hostname in the narrow
+  SMTP Host column does fire. The tip hides on notebook tab
+  change and on focus-out, so it can no longer linger over
+  the next tab, and the bottom-edge clamp uses the tip's real
+  height after packing instead of a fixed 100 px, so a very
+  long note cannot run past the screen edge.
+- SMTP Host tooltip: the SMTP Servers tab's Host column
+  (120 px) clipped long hostnames with no tooltip at all; it
+  now gets the same hover/selection tooltip as Notes.
+- screenshot.png refreshed (Dashboard, 1024x768, light
+  theme) and all 9 tabs re-captured at 900x600 in light and
+  dark and read: no visual drift since v2.2.
+
+D. 2.3.0 CUT
+- Version 2.3.0 everywhere, deterministic zip from the single
+  packaging script (tools/package_release.py), tag-triggered CI
+  + draft release workflow unchanged.
+
+Deliberately NOT built (see the v2.3 audit for the reasons):
+IMAP bounce/unsubscribe processing, multi-language UI, DNS
+auto-verification, open/click tracking (never), multi-campaign
+queue, HTML editor, update checker, CLI mode, ruff style sweep,
+changing the stored log status for uncertain rows.
+
+Still unverified on a real Windows PC: live SMTP send and the
+Windows DPAPI password round-trip (WINDOWS-ACCEPTANCE.md).
+That remains the highest-value remaining item.
