@@ -7576,6 +7576,11 @@ class App(tk.Tk if tk is not None else object):
             ("status", "Status", 98, "w", False),
             ("error", "Error", 148, "w", True)])
         frame.pack(fill="both", expand=True)
+        # v2.4 L2: the Error column (148 px) clips long text — the
+        # uncertain note alone is ~110 chars, so the amber flag's
+        # reason was unreadable in-app (only via CSV export).
+        # Same hover/selection tooltip as Limits Notes / SMTP Host.
+        self._bind_cell_tooltip(self.log_tree, "#8", "error")
         self.log_empty = ttk.Label(
             self.tab_reports, style="Muted.TLabel",
             text="No emails logged yet — sent, failed and skipped "

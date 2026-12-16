@@ -156,6 +156,25 @@ hosts = [app.srv_tree.set(i, "host")
 assert hosts and len(hosts[0]) > 17, \
     "no long Host text for the tooltip to reveal"
 
+# v2.4 C: the send-log Error column (148 px) clips long error
+# text — the uncertain note alone is ~110 chars — so it gets
+# the same hover/selection tooltip as Notes and Host.
+app.store.data["log"] = [dict(
+    time="2026-12-17T10:00:00", server="Test",
+    email="a@example.com", subject="Hi", campaign="Friends",
+    template="Hello", variant="", status="failed",
+    error="Server closed the connection "
+          f"({mf.UNCERTAIN_DELIVERY_NOTE})")]
+app._refresh_log(); app.update()
+assert app.log_tree.bind("<Motion>"), \
+    "no hover tooltip bound on the log tree"
+assert app.log_tree.bind("<<TreeviewSelect>>"), \
+    "no selection tooltip bound on the log tree"
+errors = [app.log_tree.set(i, "error")
+          for i in app.log_tree.get_children("")]
+assert errors and len(errors[0]) > 21, \
+    "no long Error text for the tooltip to reveal"
+
 app.destroy()
 print("GUI smoke OK: 9 tabs cycled, theme toggled, dialogs opened, "
       "sort stable, trees populated, store swap clears progress cache")
