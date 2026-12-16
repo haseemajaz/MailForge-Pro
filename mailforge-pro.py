@@ -3972,6 +3972,65 @@ class App(tk.Tk if tk is not None else object):
         widget.bind("<Leave>", hide, add="+")
         return widget
 
+    def _bind_notes_tooltip(self, tree):
+        """Hover tooltip for the Limits Notes column (v2.2 C):
+        Treeview clips long text inside its cell and cannot
+        wrap, so the full note is shown on hover (and on
+        selection) when it is too long to fit the cell — the
+        table itself stays narrow enough for 900x600."""
+        tip = {"win": None, "row": None}
+        def hide(_event=None):
+            if tip["win"] is not None:
+                tip["win"].destroy()
+                tip["win"] = None
+            tip["row"] = None
+        def show_at(text, x, y):
+            hide()
+            # v2.2 C: keep the tip on-screen — near the right
+            # edge it would otherwise run past the window.
+            x = min(x, tree.winfo_screenwidth() - 440)
+            y = min(y, tree.winfo_screenheight() - 100)
+            win = tk.Toplevel(tree)
+            win.wm_overrideredirect(True)
+            win.wm_geometry(f"+{x}+{y}")
+            ttk.Label(win, text=text, padding=6, relief="solid",
+                      borderwidth=1, wraplength=420).pack()
+            tip["win"] = win
+        def show(event):
+            row = tree.identify_row(event.y)
+            if tree.identify_column(event.x) != "#5" or not row:
+                hide()
+                return
+            text = tree.set(row, "notes")
+            if not text or len(text) <= 45:
+                hide()
+                return
+            if tip["row"] == row and tip["win"] is not None:
+                return
+            tip["row"] = row
+            show_at(text, event.x_root + 12, event.y_root + 16)
+        def show_selected(_event=None):
+            sel = tree.selection()
+            if not sel:
+                hide()
+                return
+            text = tree.set(sel[0], "notes")
+            if not text or len(text) <= 45:
+                hide()
+                return
+            box = tree.bbox(sel[0], "#5")
+            if not box:
+                hide()
+                return
+            tip["row"] = sel[0]
+            show_at(text, tree.winfo_rootx() + box[0] + 12,
+                    tree.winfo_rooty() + box[1] + box[3] + 4)
+        tree.bind("<Motion>", show, add="+")
+        tree.bind("<Leave>", hide, add="+")
+        tree.bind("<ButtonPress>", hide, add="+")
+        tree.bind("<<TreeviewSelect>>", show_selected, add="+")
+        return tree
+
     def _setup_dialog(self, dlg, focus=None, on_save=None):
         """Centre, transient, focus, Esc/Enter handling (V7)."""
         dlg.transient(self)
@@ -7359,6 +7418,10 @@ class App(tk.Tk if tk is not None else object):
             ("message", "Per message", 96, "e", False),
             ("notes", "Notes", 300, "w", True)])
         frame.pack(fill="both", expand=True)
+        self.limits_tree = tree
+        # v2.2 C: long Notes text is clipped in its cell —
+        # show the full text as a hover/selection tooltip.
+        self._bind_notes_tooltip(tree)
         for i, p in enumerate(PROVIDERS):
             tree.insert("", "end", tags=("odd" if i % 2 else "even",),
                         values=(

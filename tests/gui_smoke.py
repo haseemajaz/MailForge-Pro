@@ -127,6 +127,19 @@ assert app._start_send() is False, "manual dry-run returned True"
 assert not app.send_state.get("running"), "dry-run started a worker"
 app.camp_dry_run_var.set(False)
 
+# v2.2 C: the Limits Notes tooltip is bound — long Notes text
+# must be reachable on hover/selection without widening the
+# table past 900x600.
+assert hasattr(app, "limits_tree"), "limits tree not stored"
+assert app.limits_tree.bind("<Motion>"), \
+    "no hover tooltip bound on the Limits tree"
+assert app.limits_tree.bind("<<TreeviewSelect>>"), \
+    "no selection tooltip bound on the Limits tree"
+notes = [app.limits_tree.set(i, "notes")
+         for i in app.limits_tree.get_children("")]
+assert any(len(n) > 45 for n in notes), \
+    "no long Notes text for the tooltip to reveal"
+
 app.destroy()
 print("GUI smoke OK: 9 tabs cycled, theme toggled, dialogs opened, "
       "sort stable, trees populated, store swap clears progress cache")
