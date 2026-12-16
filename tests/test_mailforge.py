@@ -2829,5 +2829,68 @@ class TestBundleB23(TempStoreCase):
             "smtp.office365.outlook.com:587", 120))
 
 
+class TestBundleA24(TempStoreCase):
+    """v2.4 Bundle A: L1 — the honest "Sent %" rate must leave
+    the app in the Analytics CSV export (per group row and the
+    Total row), and L3.1 — analytics_rate must round half-up, so
+    1/8 = 12.5% displays "13%", not "12%". Tests first — all fail
+    on v2.3.0 (no sent_pct column exists; rate rounds half-even)."""
+
+    def _log_10_0_10(self):
+        # 10 sent + 10 uncertain (note-tagged failed rows) for
+        # campaign C, plus 1 sent for campaign D.
+        log = [dict(status="sent", campaign="C", template="T",
+                    variant="A", server="S") for _ in range(10)]
+        log += [dict(status="failed", campaign="C", template="T",
+                     variant="A", server="S",
+                     error="Server closed the connection "
+                           f"({mf.UNCERTAIN_DELIVERY_NOTE})")
+                for _ in range(10)]
+        log.append(dict(status="sent", campaign="D", template="T",
+                        variant="A", server="S"))
+        return log
+
+    def test_l1_export_rows_carry_sent_pct(self):
+        stats = mf.log_analytics(self._log_10_0_10())
+        rows = mf.analytics_csv_rows(stats)
+        self.assertEqual(rows[0][-1], "sent_pct")
+        # Total row: 11 sent / (11 + 10 uncertain) = 52%.
+        self.assertEqual(rows[1][0], "Total")
+        self.assertEqual(rows[1][-1], "52%")
+        # Campaign C row: 10/0/10 reads "50%" in the file too,
+        # not "100%" as a hand recompute would give.
+        camp_c = [r for r in rows if r[0] == "Campaign"
+                  and r[1] == "C"]
+        self.assertEqual(len(camp_c), 1)
+        self.assertEqual(camp_c[0][-1], "50%")
+        # Campaign D row: 1/0/0 stays "100%".
+        camp_d = [r for r in rows if r[0] == "Campaign"
+                  and r[1] == "D"]
+        self.assertEqual(len(camp_d), 1)
+        self.assertEqual(camp_d[0][-1], "100%")
+
+    def test_l1_export_total_rate_empty(self):
+        stats = mf.log_analytics([])
+        rows = mf.analytics_csv_rows(stats)
+        self.assertEqual(rows[1][0], "Total")
+        self.assertEqual(rows[1][-1], "-")
+
+    def test_l1_rate_half_up_rounding(self):
+        # 1/8 = 12.5% must read "13%" (half-up), not "12%"
+        # (Python's round-half-even formatting).
+        self.assertEqual(
+            mf.analytics_rate(dict(sent=1, failed=7, uncertain=0)),
+            "13%")
+        self.assertEqual(
+            mf.analytics_rate(dict(sent=3, failed=5, uncertain=0)),
+            "38%")
+        self.assertEqual(
+            mf.analytics_rate(dict(sent=5, failed=3, uncertain=0)),
+            "63%")
+        self.assertEqual(
+            mf.analytics_rate(dict(sent=1, failed=3, uncertain=0)),
+            "25%")
+
+
 if __name__ == "__main__":
     unittest.main()

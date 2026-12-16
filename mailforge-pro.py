@@ -1775,8 +1775,48 @@ def analytics_rate(bucket):
     campaign with 10 sent / 0 failed / 10 uncertain read "100%"."""
     denom = (bucket.get("sent", 0) + bucket.get("failed", 0)
              + bucket.get("uncertain", 0))
-    return (f"{100.0 * bucket.get('sent', 0) / denom:.0f}%"
-            if denom else "-")
+    if not denom:
+        return "-"
+    # v2.4 L3.1: round half-up, not half-even — 1/8 = 12.5%
+    # must display "13%", not "12%" (Python's :.0f% rounds
+    # half to even). int(x + 0.5) is exact here: the inputs are
+    # small non-negative counts, so no float edge bites.
+    pct = int(100.0 * bucket.get("sent", 0) / denom + 0.5)
+    return f"{pct}%"
+
+
+def analytics_csv_rows(stats):
+    """Rows for the Analytics CSV export (v2.4 L1): the honest
+    "Sent %" rate must leave the app — the export used to write
+    only raw counts, so anyone quoting from the file recomputed
+    by hand, and the natural recompute sent / (sent + failed)
+    is exactly the v2.3 overstatement (10/0/10 reads "100%" on
+    paper, "50%" on screen). Every row carries a sent_pct column
+    filled with analytics_rate(), including the Total row. The
+    group order and labels match the dialog's rows."""
+    rows = [["group", "name", "sent", "failed", "uncertain",
+             "skipped", "other", "sent_pct"]]
+    total = stats["total"]
+    rows.append(["Total", "all", total["sent"], total["failed"],
+                 total["uncertain"], total["skipped"],
+                 total["other"], analytics_rate(total)])
+    for title, group in (
+            ("Campaign", "by_campaign"),
+            ("Campaign x variant", "by_campaign_variant"),
+            ("Template", "by_template"),
+            ("A/B variant", "by_variant"),
+            ("Server", "by_server")):
+        for key in sorted(stats[group], key=lambda k: str(
+                stats[group][k].get("label", k))):
+            b = stats[group][key]
+            label = b.get("label", key)
+            if group == "by_campaign_variant":
+                label = (f"{label} — variant "
+                         f"{b.get('variant','')}")
+            rows.append([title, csv_safe_cell(label), b["sent"],
+                         b["failed"], b["uncertain"], b["skipped"],
+                         b["other"], analytics_rate(b)])
+    return rows
 
 
 def log_row_tag(status, error):
@@ -1803,7 +1843,14 @@ def cell_text_fits(text, col_width_px, char_px=7):
     the hover tooltip should only fire when the text is actually
     clipped, not for a fixed 45-char threshold — the Limits Notes
     column stretches to ~390 px at 900x600 (~55 chars), while the
-    SMTP Host column is only 120 px (~17 chars)."""
+    SMTP Host column is only 120 px (~17 chars).
+    Known approximation (v2.4 L3.2): char_px=7 is a fixed average
+    for a proportional font — wide glyphs (W, M, ~11 px in
+    Segoe UI 9 pt) can clip with no tooltip, narrow glyphs
+    (i, l, .) over-trigger one. Kept deliberately: measuring with
+    tkinter.font would break this pure function (no Tk needed)
+    and the pinned tests; the error is one tooltip either way,
+    never a lost value — the full text is always in the CSV."""
     return len(str(text or "")) * char_px <= col_width_px
 
 
@@ -7635,7 +7682,8 @@ class App(tk.Tk if tk is not None else object):
                 f"{total['sent']} sent, {total['failed']} "
                 f"failed, {total['uncertain']} uncertain, "
                 f"{total['skipped']} skipped, "
-                f"{total['other']} other/paused"))
+                f"{total['other']} other/paused — "
+                f"Sent %: {analytics_rate(total)}"))
             rows = []
             for title, group in (
                     ("Campaign", "by_campaign"),
@@ -7679,29 +7727,10 @@ class App(tk.Tk if tk is not None else object):
                 return
             with open(path, "w", newline="", encoding="utf-8") as f:
                 w = csv.writer(f)
-                w.writerow(["group", "name", "sent", "failed",
-                            "uncertain", "skipped", "other"])
-                w.writerow(["Total", "all", stats["total"]["sent"],
-                            stats["total"]["failed"],
-                            stats["total"]["uncertain"],
-                            stats["total"]["skipped"],
-                            stats["total"]["other"]])
-                for title, group in (
-                        ("Campaign", "by_campaign"),
-                        ("Campaign x variant", "by_campaign_variant"),
-                        ("Template", "by_template"),
-                        ("A/B variant", "by_variant"),
-                        ("Server", "by_server")):
-                    for key in sorted(stats[group], key=lambda k: str(
-                            stats[group][k].get("label", k))):
-                        b = stats[group][key]
-                        label = b.get("label", key)
-                        if group == "by_campaign_variant":
-                            label = (f"{label} — variant "
-                                     f"{b.get('variant','')}")
-                        w.writerow([title, csv_safe_cell(label),
-                                    b["sent"], b["failed"], b["uncertain"],
-                                    b["skipped"], b["other"]])
+                # v2.4 L1: the rows carry the honest sent_pct
+                # column — the export must not force a hand
+                # recompute that drops uncertain again.
+                w.writerows(analytics_csv_rows(stats))
             messagebox.showinfo(APP_NAME, f"Analytics saved:\n{path}")
         ttk.Button(controls, text="Export CSV…",
                    command=export_csv).pack(side="left", padx=6)
