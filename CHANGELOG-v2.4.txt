@@ -1,0 +1,81 @@
+MailForge Pro - Changelog
+Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
+==========================================================
+
+v2.4.0 (2026-12-17) - Analytics CSV carries the honest Sent %
+rate, half-up rounding, log Error tooltip
+----------------------------------------------------------------
+Implemented from the v2.4 improvement audit (A -> B -> C -> D).
+151 unit tests + ruff (bug-catching subsets) + GUI smoke with
+tab/dialog assertions (Ubuntu xvfb and Windows) in CI on
+Ubuntu/Windows/macOS x Python 3.9/3.12/3.13/3.14, now also on
+tag pushes. Data schema stays v3; v2.3 data loads unchanged.
+The feature surface is CONVERGED again after v2.4 (eighth
+confirmation): future cycles only on user demand,
+provider-limit changes, or Windows-acceptance findings. This
+is a small patch (roughly a quarter of v2.3), not a feature
+cycle. No High and no Medium was found in the v2.4 audit.
+
+A. CORRECTNESS - THE HONEST RATE CAN LEAVE THE APP
+- L1: v2.3 put the honest "Sent %" rate in the Analytics
+  dialog, but the CSV export wrote only raw counts — no rate
+  column on any group row or the Total row, and the dialog's
+  total label showed no overall rate either. Anyone quoting
+  from the export recomputed by hand, and the natural
+  recompute sent / (sent + failed) is exactly the v2.3
+  overstatement (10/0/10 reads "100%" on paper, "50%" on
+  screen). A new analytics_csv_rows() helper adds a sent_pct
+  column — analytics_rate() per group row and for the Total
+  row — and export_csv() now writes those rows; the dialog's
+  total label shows the overall rate too ("Sent %: 50%").
+  Tests: 10/0/10 exports "50%", 10/0/0 exports "100%",
+  empty total exports "-".
+- L3.1: analytics_rate() rounded half-to-even (Python's
+  :.0f%), so 1/8 = 12.5% displayed "12%". It now rounds
+  half-up (int(x + 0.5)), so 1/8 reads "13%", 3/8 "38%",
+  5/8 "63%". The honest number should round the honest way.
+- L3.2 recorded, not changed: cell_text_fits() assumes
+  7 px per character for a proportional font — wide glyphs
+  can clip with no tooltip, narrow ones over-trigger. Kept
+  deliberately (its docstring now says so): measuring with
+  tkinter.font would break the pure function and its pinned
+  tests, and the error is one tooltip either way, never a
+  lost value — the full text is always in the CSV.
+
+B. HONESTY - VERIFICATION PASS FOR A
+- The v2.3 L1/L2 tests, the new export tests and the v2.2 B
+  tests were re-run green together; no stored log status and
+  no analytics history changed — the export is a new column
+  only, and the stored row keeps status "failed". No new
+  honesty defect was found this cycle, so Bundle B is a
+  verification pass with no code diff.
+
+C. VISUAL & POLISH
+- L2: the send-log Error column (148 px) clipped long error
+  text — the uncertain note alone is ~110 chars, so the
+  reason an amber row is amber was unreadable in-app and
+  only reachable via CSV export. One binding,
+  _bind_cell_tooltip(self.log_tree, "#8", "error"), reusing
+  the v2.3 width-aware helper unchanged; GUI smoke seeds a
+  long-error log row and asserts the hover + selection
+  bindings exist on the log tree.
+- screenshot.png refreshed (Dashboard, 1024x768, light
+  theme) and all 9 tabs re-captured at 900x600 in light and
+  dark and read: no visual drift since v2.3.
+
+D. 2.4.0 CUT
+- Version 2.4.0 everywhere, deterministic zip from the single
+  packaging script (tools/package_release.py), tag-triggered CI
+  + draft release workflow unchanged.
+
+Deliberately NOT built (see the v2.4 audit for the reasons):
+IMAP bounce/unsubscribe processing, multi-language UI, DNS
+auto-verification, open/click tracking (never), multi-campaign
+queue, HTML editor, update checker, CLI mode, ruff style sweep,
+changing the stored log status for uncertain rows, Templates
+Subject / Contacts Tags tooltips (lower value than the log
+Error column; optional one-liners, not scope).
+
+Still unverified on a real Windows PC: live SMTP send and the
+Windows DPAPI password round-trip (WINDOWS-ACCEPTANCE.md).
+That remains the highest-value remaining item.

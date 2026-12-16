@@ -2,12 +2,12 @@
 
 One page. Run on a real Windows PC (Windows 10/11, Python 3.9+ with
 Tkinter, or the release zip). Live SMTP send and DPAPI password
-encryption have been "unverified" for ten releases — this checklist
+encryption have been "unverified" for eleven releases — this checklist
 is the highest-value remaining item. Record the result below and
 keep the filled copy with the release notes.
 
 ## 1. First run
-- [ ] Unzip `MailForge-Pro-v2.3.0.zip`, double-click `RUN.bat` (or
+- [ ] Unzip `MailForge-Pro-v2.4.0.zip`, double-click `RUN.bat` (or
       `python mailforge-pro.py`). The window opens, 9 tabs, no errors.
 - [ ] Dashboard shows the 3-step first-run guide.
 - [ ] `mailforge_data.json` is created next to the app (not in the zip).
