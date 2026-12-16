@@ -2669,5 +2669,101 @@ class TestBundleA22(_ResumeAppMixin, TempStoreCase):
 
 
 
+
+class TestBundleB22(_ResumeAppMixin, TempStoreCase):
+    """v2.2 Bundle B: L2 — uncertain deliveries counted
+    separately in the finish line and in Reports analytics
+    (stored log status stays "failed"); L3 — start-over
+    re-warns about uncertain recipients. Tests first — all
+    fail on v2.1.0 + Bundle A."""
+
+    def test_l2_worker_finish_line_counts_uncertain_separately(self):
+        app = make_worker_app()
+        said = []
+        app._say = said.append
+        class FakeConn:
+            def send_message(self, msg):
+                raise smtplib.SMTPServerDisconnected(
+                    "Connection unexpectedly closed")
+            def quit(self): pass
+            def close(self): pass
+        orig = mf.smtp_connect
+        mf.smtp_connect = lambda server: FakeConn()
+        try:
+            app._send_worker(
+                dict(name="L", contacts=[dict(email="x@example.com")]),
+                dict(name="T", subject="Hi", body="B",
+                     format="Plain text"),
+                0, [srv_dict("a", "h1")], camp_name="k", options={})
+        finally:
+            mf.smtp_connect = orig
+        finish = [m for m in said if m.startswith("Finished.")]
+        self.assertEqual(len(finish), 1)
+        self.assertIn("Failed: 0", finish[0])
+        self.assertIn("Uncertain (new): 1", finish[0])
+        # The run is NOT completed — progress (the only record
+        # of the uncertainty) must be kept, not wiped.
+        prog = app.store.data["campaign_progress"].get("k", {})
+        self.assertEqual(prog.get("uncertain_emails", []),
+                         ["x@example.com"])
+        # The stored log row is unchanged: status "failed".
+        rows = [r for r in app.store.data["log"]
+                if r["email"] == "x@example.com"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "failed")
+        self.assertIn("delivery uncertain", rows[0]["error"])
+
+    def test_l2_analytics_uncertain_bucket(self):
+        log = [
+            dict(status="sent", campaign="C", template="T",
+                 variant="A", server="S"),
+            dict(status="failed", campaign="C", template="T",
+                 variant="A", server="S", error="550 user unknown"),
+            dict(status="failed", campaign="C", template="T",
+                 variant="A", server="S",
+                 error="Server closed the connection "
+                       f"({mf.UNCERTAIN_DELIVERY_NOTE})"),
+            dict(status="failed", campaign="C", template="T",
+                 variant="A", server="S"),
+        ]
+        stats = mf.log_analytics(log)
+        self.assertEqual(stats["total"]["sent"], 1)
+        self.assertEqual(stats["total"]["failed"], 2)
+        self.assertEqual(stats["total"]["uncertain"], 1)
+        self.assertEqual(stats["by_campaign"]["C"]["uncertain"], 1)
+        self.assertEqual(stats["by_campaign"]["C"]["failed"], 2)
+
+
+    def test_l3_start_over_warns_and_can_cancel(self):
+        contacts = [dict(email=e) for e in (
+            "s@example.com", "f@example.com",
+            "u@example.com", "n@example.com")]
+        app = self._resume_app(contacts)
+        # Resume? No. Start over despite the uncertain one? No.
+        started, sent, prompts = self._run_start_over(app, [False, False])
+        self.assertFalse(started)
+        self.assertEqual(sent, [])
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("delivery-uncertain", prompts[1])
+        self.assertIn("may already have been delivered", prompts[1])
+        # Progress is kept untouched.
+        prog = app.store.data["campaign_progress"]["id:c1"]
+        self.assertEqual(prog["uncertain_emails"], ["u@example.com"])
+        self.assertEqual(prog["failed_emails"], ["f@example.com"])
+
+    def test_l3_start_over_confirmed_mails_everyone(self):
+        contacts = [dict(email=e) for e in (
+            "s@example.com", "f@example.com",
+            "u@example.com", "n@example.com")]
+        app = self._resume_app(contacts)
+        # Resume? No. Start over despite the uncertain one? Yes.
+        started, sent, prompts = self._run_start_over(app, [False, True])
+        self.assertTrue(started)
+        self.assertFalse(app.send_thread.is_alive())
+        self.assertEqual(sorted(sent), [
+            "f@example.com", "n@example.com",
+            "s@example.com", "u@example.com"])
+        self.assertEqual(len(prompts), 2)
+
 if __name__ == "__main__":
     unittest.main()

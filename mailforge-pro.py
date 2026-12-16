@@ -1701,7 +1701,11 @@ def log_analytics(log, date_from="", date_to="",
     cross-tab, optional inclusive date range, seed/test rows
     excluded by default. No tracking — only what the app sent."""
     def bucket():
-        return dict(sent=0, failed=0, skipped=0, other=0)
+        # v2.2 L2: uncertain deliveries get their own bucket —
+        # keyed on the log note text, never on a changed stored
+        # status (the row stays "failed", so analytics history
+        # and older exports keep their meaning).
+        return dict(sent=0, failed=0, uncertain=0, skipped=0, other=0)
     result = dict(total=bucket(), by_campaign={}, by_template={},
                   by_variant={}, by_server={},
                   by_campaign_variant={})
@@ -1729,8 +1733,10 @@ def log_analytics(log, date_from="", date_to="",
                                            "(test email)")):
             continue
         status = str(row.get("status", ""))
-        kind = ("sent" if status == "sent" else
-                "failed" if status == "failed" else
+        kind = (("uncertain" if UNCERTAIN_DELIVERY_NOTE in str(
+                    row.get("error", "")) else "failed")
+                if status == "failed" else
+                "sent" if status == "sent" else
                 "skipped" if status.startswith("skipped") else "other")
         # v1.7 M11: counts are RECIPIENTS, not messages — a row
         # with CC/BCC counts its accepted recipients.
@@ -6623,6 +6629,25 @@ class App(tk.Tk if tk is not None else object):
                     uncertain_skip = {e.lower()
                                       for e in uncertain_before}
             else:
+                # v2.2 L3: starting over also re-mails the
+                # delivery-uncertain recipients, whose copies
+                # may already have been delivered — confirm
+                # that explicitly; declining cancels the send
+                # and keeps the saved progress.
+                if uncertain_before and not messagebox.askyesno(
+                        APP_NAME,
+                        f"Starting over will also re-mail "
+                        f"{len(uncertain_before)} delivery-uncertain "
+                        "contact(s) — the server dropped the "
+                        "connection after sending, so a copy may "
+                        "already have been delivered.\n\n"
+                        "Continue with start over?\n"
+                        "Yes = send to everyone again, No = cancel "
+                        "and keep the saved progress."):
+                    return self._send_problem(
+                        "Start-over cancelled — progress kept. "
+                        "Start again and choose Resume to retry "
+                        "only the certain failures.", auto)
                 start_over = True
         # --- mutation phase: everything validated above ---
         if legacy_key and legacy_key != key and prog is not None:
@@ -6694,6 +6719,9 @@ class App(tk.Tk if tk is not None else object):
             _seen.add(_e); contacts.append(_c)
         total = len(contacts); done = sent = failed = skipped = resumed = 0
         uncertain_skipped = 0
+        # v2.2 L2: deliveries that failed ambiguously this run
+        # are tallied separately from plain failures.
+        uncertain_failed = 0
         resume_emails = resume_emails or set()
         # v2.1 M1: delivery-uncertain recipients are NOT mailed
         # on this run unless the user explicitly confirmed
@@ -6956,7 +6984,15 @@ class App(tk.Tk if tk is not None else object):
                         self._sleep_interruptible(batch_pause)
                         sent_since_batch = 0
                 else:
-                    failed += 1
+                    # v2.2 L2: an ambiguous failure is tallied
+                    # as uncertain, not as a plain failure — the
+                    # finish line and analytics say so, while the
+                    # stored log row stays status "failed" (v2.1).
+                    uncertain = isinstance(exc, SendPhaseDisconnectError)
+                    if uncertain:
+                        uncertain_failed += 1
+                    else:
+                        failed += 1
                     last_send_per_domain[
                         email.rsplit("@", 1)[-1].lower()] = time.time()
                     # v2.1 M1: a disconnect from send_message
@@ -6966,7 +7002,6 @@ class App(tk.Tk if tk is not None else object):
                     # in the log, so a resume never blindly
                     # re-mails it (v2.0 M2's duplicate, returned
                     # through the resume path).
-                    uncertain = isinstance(exc, SendPhaseDisconnectError)
                     self._mark_progress_failed(
                         camp_name, email, uncertain=uncertain)
                     log_err = (_uncertain_error_text(exc)
@@ -7015,7 +7050,10 @@ class App(tk.Tk if tk is not None else object):
                          # unfinished work — clearing progress here
                          # would lose the only record that their
                          # delivery is uncertain.
-                         and uncertain_skipped == 0)
+                         and uncertain_skipped == 0
+                         # v2.2 L2: same for uncertain failures
+                         # created on this run.
+                         and uncertain_failed == 0)
             if completed:
                 self._clear_progress(camp_name)
             self._pending_saves = getattr(self, "_pending_saves", 0) + 1
@@ -7025,6 +7063,9 @@ class App(tk.Tk if tk is not None else object):
             self.after(0, lambda: (
                 self._say(f"Finished. Sent: {sent}  Failed: {failed}  "
                           f"Skipped: {skipped}  Resumed (already sent): {resumed}"
+                          + (f"  Uncertain (new): "
+                             f"{uncertain_failed}" if uncertain_failed
+                             else "")
                           + (f"  Uncertain (not retried): "
                              f"{uncertain_skipped}" if uncertain_skipped
                              else "")
@@ -7444,6 +7485,7 @@ class App(tk.Tk if tk is not None else object):
             ("name", "Name", 240, "w", True),
             ("sent", "Sent", 70, "e", False),
             ("failed", "Failed", 70, "e", False),
+            ("uncertain", "Uncertain", 80, "e", False),
             ("skipped", "Skipped", 80, "e", False),
             ("rate", "Sent %", 70, "e", False)])
         frame.pack(fill="both", expand=True, padx=8, pady=8)
@@ -7467,7 +7509,8 @@ class App(tk.Tk if tk is not None else object):
             total_label.config(text=(
                 f"Total (recipients, CC/BCC included): "
                 f"{total['sent']} sent, {total['failed']} "
-                f"failed, {total['skipped']} skipped, "
+                f"failed, {total['uncertain']} uncertain, "
+                f"{total['skipped']} skipped, "
                 f"{total['other']} other/paused"))
             rows = []
             for title, group in (
@@ -7487,7 +7530,7 @@ class App(tk.Tk if tk is not None else object):
                     rate = (f"{100.0 * b['sent'] / denom:.0f}%"
                             if denom else "-")
                     rows.append((title, label, b["sent"], b["failed"],
-                                 b["skipped"], rate))
+                                 b["uncertain"], b["skipped"], rate))
             for i, row in enumerate(rows):
                 tree.insert("", "end", tags=(
                     "odd" if i % 2 else "even",), values=row)
@@ -7515,9 +7558,10 @@ class App(tk.Tk if tk is not None else object):
             with open(path, "w", newline="", encoding="utf-8") as f:
                 w = csv.writer(f)
                 w.writerow(["group", "name", "sent", "failed",
-                            "skipped", "other"])
+                            "uncertain", "skipped", "other"])
                 w.writerow(["Total", "all", stats["total"]["sent"],
                             stats["total"]["failed"],
+                            stats["total"]["uncertain"],
                             stats["total"]["skipped"],
                             stats["total"]["other"]])
                 for title, group in (
@@ -7534,8 +7578,8 @@ class App(tk.Tk if tk is not None else object):
                             label = (f"{label} — variant "
                                      f"{b.get('variant','')}")
                         w.writerow([title, csv_safe_cell(label),
-                                    b["sent"], b["failed"], b["skipped"],
-                                    b["other"]])
+                                    b["sent"], b["failed"], b["uncertain"],
+                                    b["skipped"], b["other"]])
             messagebox.showinfo(APP_NAME, f"Analytics saved:\n{path}")
         ttk.Button(controls, text="Export CSV…",
                    command=export_csv).pack(side="left", padx=6)
