@@ -2765,5 +2765,69 @@ class TestBundleB22(_ResumeAppMixin, TempStoreCase):
             "s@example.com", "u@example.com"])
         self.assertEqual(len(prompts), 2)
 
+class TestBundleA23(TempStoreCase):
+    """v2.3 Bundle A: L1 — the analytics "Sent %" rate must count
+    uncertain deliveries in its denominator, or a campaign with
+    10 sent / 0 failed / 10 uncertain reads "100%". Tests first —
+    all fail on v2.2.0 (denominator is sent + failed only)."""
+
+    def test_l1_rate_includes_uncertain(self):
+        self.assertEqual(
+            mf.analytics_rate(dict(sent=10, failed=0, uncertain=10)),
+            "50%")
+
+    def test_l1_rate_unchanged_without_uncertain(self):
+        self.assertEqual(
+            mf.analytics_rate(dict(sent=10, failed=0, uncertain=0)),
+            "100%")
+        self.assertEqual(
+            mf.analytics_rate(dict(sent=5, failed=5, uncertain=0)),
+            "50%")
+
+    def test_l1_rate_empty_bucket(self):
+        self.assertEqual(
+            mf.analytics_rate(dict(sent=0, failed=0, uncertain=0)),
+            "-")
+        # Uncertain-only attempts are attempted deliveries too.
+        self.assertEqual(
+            mf.analytics_rate(dict(sent=0, failed=0, uncertain=4)),
+            "0%")
+
+
+class TestBundleB23(TempStoreCase):
+    """v2.3 Bundle B: L2 — uncertain rows get a distinct amber
+    "uncertain" tag in the send log instead of the plain red
+    "failed" tag. Tests first — all fail on v2.2.0 + Bundle A."""
+
+    def test_l2_uncertain_row_tag(self):
+        self.assertEqual(
+            mf.log_row_tag("failed",
+                           "Server closed the connection "
+                           f"({mf.UNCERTAIN_DELIVERY_NOTE})"),
+            "uncertain")
+
+    def test_l2_plain_failure_row_tag(self):
+        self.assertEqual(mf.log_row_tag("failed", "550 user unknown"),
+                         "failed")
+        self.assertEqual(mf.log_row_tag("failed", ""), "failed")
+
+    def test_l2_other_row_tags(self):
+        self.assertEqual(mf.log_row_tag("sent", ""), "sent")
+        self.assertEqual(mf.log_row_tag("skipped (cap)", ""), "skipped")
+        self.assertEqual(mf.log_row_tag("paused", ""), "skipped")
+        # Anything else leaves the zebra to the caller.
+        self.assertIsNone(mf.log_row_tag("other", ""))
+
+    def test_l2_cell_text_fits(self):
+        # Bundle C helper (width-aware tooltip threshold): a
+        # 46-char note fits the stretched ~390 px Notes column,
+        # a 60-char note does not.
+        self.assertTrue(mf.cell_text_fits("x" * 46, 390))
+        self.assertFalse(mf.cell_text_fits("x" * 60, 390))
+        self.assertTrue(mf.cell_text_fits("x" * 17, 120))
+        self.assertFalse(mf.cell_text_fits(
+            "smtp.office365.outlook.com:587", 120))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1765,6 +1765,48 @@ def log_analytics(log, date_from="", date_to="",
         cross[kind] += count
     return result
 
+
+def analytics_rate(bucket):
+    """"Sent %" for one analytics bucket (v2.3 L1): the denominator
+    counts uncertain deliveries too — an uncertain delivery is an
+    attempted delivery with unknown outcome, so counting it is
+    the conservative direction; it can never inflate the rate.
+    Before v2.3 the denominator was sent + failed only, so a
+    campaign with 10 sent / 0 failed / 10 uncertain read "100%"."""
+    denom = (bucket.get("sent", 0) + bucket.get("failed", 0)
+             + bucket.get("uncertain", 0))
+    return (f"{100.0 * bucket.get('sent', 0) / denom:.0f}%"
+            if denom else "-")
+
+
+def log_row_tag(status, error):
+    """Send-log row tag for one log row (v2.3 L2): uncertain
+    deliveries get their own "uncertain" tag (amber, like
+    "skipped") instead of the plain red "failed" tag — keyed on
+    the same UNCERTAIN_DELIVERY_NOTE substring log_analytics
+    already uses, and the stored status stays "failed".
+    Returns None when the caller should use the zebra tag."""
+    status = str(status or "")
+    if status == "sent":
+        return "sent"
+    if status == "failed":
+        if UNCERTAIN_DELIVERY_NOTE in str(error or ""):
+            return "uncertain"
+        return "failed"
+    if status.startswith(("skipped", "paused")):
+        return "skipped"
+    return None
+
+
+def cell_text_fits(text, col_width_px, char_px=7):
+    """Whether a cell's text fits its column width (v2.3 L3):
+    the hover tooltip should only fire when the text is actually
+    clipped, not for a fixed 45-char threshold — the Limits Notes
+    column stretches to ~390 px at 900x600 (~55 chars), while the
+    SMTP Host column is only 120 px (~17 chars)."""
+    return len(str(text or "")) * char_px <= col_width_px
+
+
 def relative_attachment_path(path, base_dir=None):
     """Store attachment paths relative to the app folder when
     they live under it (v1.7 M3): a workspace exported on one PC
@@ -3811,6 +3853,7 @@ class App(tk.Tk if tk is not None else object):
             tree.tag_configure("even", background=c["field"])
             tree.tag_configure("sent", foreground=c["ok"])
             tree.tag_configure("failed", foreground=c["danger"])
+            tree.tag_configure("uncertain", foreground=c["amber"])
             tree.tag_configure("skipped", foreground=c["amber"])
         except Exception as e:
             self._log_theme_error_once("tree", tree, e)
@@ -7497,10 +7540,8 @@ class App(tk.Tk if tk is not None else object):
                         ("time", "server", "email", "subject", "status", "error")).lower()]
         for i, r in enumerate(_rows[-2000:]):
             status = str(r.get("status", ""))
-            tag = ("sent" if status == "sent" else
-                   "failed" if status == "failed" else
-                   "skipped" if status.startswith(("skipped", "paused"))
-                   else "odd" if i % 2 else "even")
+            tag = log_row_tag(status, r.get("error", "")) or (
+                "odd" if i % 2 else "even")
             self.log_tree.insert("", "end", tags=(tag,), values=(
                 str(r.get("time", ""))[:16].replace("T", " "),
                 r.get("server", ""), r.get("email", ""),
@@ -7589,9 +7630,7 @@ class App(tk.Tk if tk is not None else object):
                     label = b.get("label", key)
                     if group == "by_campaign_variant":
                         label = f"{label} — variant {b.get('variant','')}"
-                    denom = b["sent"] + b["failed"]
-                    rate = (f"{100.0 * b['sent'] / denom:.0f}%"
-                            if denom else "-")
+                    rate = analytics_rate(b)
                     rows.append((title, label, b["sent"], b["failed"],
                                  b["uncertain"], b["skipped"], rate))
             for i, row in enumerate(rows):
