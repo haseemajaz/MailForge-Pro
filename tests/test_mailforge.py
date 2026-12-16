@@ -2527,6 +2527,147 @@ class TestBundleB21(TempStoreCase):
         self.assertTrue(any("form state" in m.lower()
                             for m in cm.output), cm.output)
 
+class _ResumeAppMixin:
+    """Shared resume-app builder (v2.2): the same helper
+    TestBundleA21 defines, factored out so the v2.2 classes
+    can use it without subclassing A21 and re-running its
+    tests (which would inflate the suite count)."""
+
+    def _var(self, value=""):
+        class Var:
+            def __init__(self, v): self.v = v
+            def get(self): return self.v
+            def set(self, v): self.v = v
+            def insert(self, i, v): self.v = v
+            def delete(self, a, b): self.v = ""
+        return Var(value)
+
+    def _resume_app(self, contacts):
+        app = make_worker_app()
+        app.send_state = dict(running=False, paused=False, stop=False)
+        app._loaded_campaign_id = "c1"
+        app.store.data["campaigns"] = [dict(
+            id="c1", name="C", list="L", template="T")]
+        app.store.data["campaign_progress"]["id:c1"] = dict(
+            sent_emails=["s@example.com"],
+            failed_emails=["f@example.com"],
+            uncertain_emails=["u@example.com"],
+            list="L", template="T", campaign_id="c1")
+        app.camp_name = self._var("C")
+        app.camp_reply = self._var("")
+        app._campaign_inputs = lambda: (
+            dict(name="L", id="l1", contacts=contacts),
+            dict(name="T", id="t1", subject="Hi", body="B"), 0)
+        app._campaign_numbers = lambda quiet=False: (0, 50, 0.0)
+        app._campaign_options = lambda quiet=False: dict(
+            footer="", domain_delay=0, cc=[], bcc=[], dry_run=False,
+            auto_suppress=False, subject_b="", ab_enabled=False,
+            attachments=[], schedule_at="", window_start="",
+            window_end="", auto_resume=False)
+        app._preflight = lambda quiet=False: []
+        app._update_button_states = lambda: None
+        app.store.data["servers"] = [srv_dict("a", "h1")]
+        return app
+
+
+    def _run_start_over(self, app, answers):
+        sent = []
+        class FakeConn:
+            def send_message(self, msg):
+                sent.append(msg["To"]); return {}
+            def quit(self): pass
+            def close(self): pass
+        orig_conn = mf.smtp_connect
+        mf.smtp_connect = lambda server: FakeConn()
+        orig_ask = mf.messagebox.askyesno
+        orig_err = mf.messagebox.showerror
+        prompts = []
+        it = iter(answers)
+        def ask(*a, **k):
+            prompts.append(a[1] if len(a) > 1 else "")
+            return next(it)
+        mf.messagebox.askyesno = ask
+        mf.messagebox.showerror = lambda *a, **k: None
+        try:
+            started = app._start_send(auto=False)
+            if started:
+                app.send_thread.join(timeout=10)
+        finally:
+            mf.smtp_connect = orig_conn
+            mf.messagebox.askyesno = orig_ask
+            mf.messagebox.showerror = orig_err
+        return started, sent, prompts
+
+
+class TestBundleA22(_ResumeAppMixin, TempStoreCase):
+    """v2.2 Bundle A: L1 — a recipient must never sit in both
+    failed_emails and uncertain_emails at once. Tests first —
+    all fail on v2.1.0 (the uncertain branch returns early
+    without discarding from failed; validate_data never
+    normalises across lists)."""
+
+    def test_l1_mark_uncertain_discards_from_failed(self):
+        app = make_worker_app()
+        app._mark_progress_failed("k", "x@example.com")
+        app._mark_progress_failed("k", "x@example.com", uncertain=True)
+        prog = app.store.data["campaign_progress"]["k"]
+        self.assertEqual(prog["uncertain_emails"], ["x@example.com"])
+        self.assertEqual(prog["failed_emails"], [])
+        # And the reverse direction still holds (v2.1 behaviour):
+        # a later certain failure supersedes the uncertainty.
+        app._mark_progress_failed("k", "x@example.com")
+        prog = app.store.data["campaign_progress"]["k"]
+        self.assertEqual(prog["failed_emails"], ["x@example.com"])
+        self.assertEqual(prog["uncertain_emails"], [])
+
+    def test_l1_validate_data_normalises_dual_listed(self):
+        # A v2.1 file can already contain a dual-listed address
+        # (certain failure in run 1, disconnect on resume in run
+        # 2) — loading it must normalise, not carry it silently.
+        data, err = mf.validate_data({
+            "campaign_progress": {"id:c1": dict(
+                sent_emails=[], failed_emails=["d@example.com"],
+                uncertain_emails=["d@example.com"],
+                name="C", list="L", template="T", campaign_id="c1")}})
+        self.assertEqual(err, "")
+        prog = data["campaign_progress"]["id:c1"]
+        self.assertEqual(prog["uncertain_emails"], ["d@example.com"])
+        self.assertEqual(prog["failed_emails"], [])
+        # A confirmed send wins over both other lists.
+        data, err = mf.validate_data({
+            "campaign_progress": {"id:c1": dict(
+                sent_emails=["s@example.com"],
+                failed_emails=["s@example.com"],
+                uncertain_emails=["s@example.com"],
+                name="C", list="L", template="T", campaign_id="c1")}})
+        self.assertEqual(err, "")
+        prog = data["campaign_progress"]["id:c1"]
+        self.assertEqual(prog["sent_emails"], ["s@example.com"])
+        self.assertEqual(prog["failed_emails"], [])
+        self.assertEqual(prog["uncertain_emails"], [])
+
+
+    def test_l1_resume_prompt_counts_moved_recipient_once(self):
+        contacts = [dict(email=e) for e in (
+            "s@example.com", "f@example.com",
+            "u@example.com", "n@example.com")]
+        app = self._resume_app(contacts)
+        # f failed certainly in run 1, then disconnected on
+        # resume in run 2: it must now be uncertain only.
+        app._mark_progress_failed("id:c1", "f@example.com",
+                                  uncertain=True)
+        prog = app.store.data["campaign_progress"]["id:c1"]
+        self.assertEqual(prog["failed_emails"], [])
+        self.assertEqual(sorted(prog["uncertain_emails"]),
+                         ["f@example.com", "u@example.com"])
+        # Resume? Yes. Retry the uncertain ones too? No.
+        started, sent, prompts = self._run_start_over(app, [True, False])
+        self.assertTrue(started)
+        self.assertIn("2 delivery-uncertain", prompts[0])
+        self.assertNotIn("failure(s) that will be retried", prompts[0])
+        self.assertEqual(sorted(sent), ["n@example.com"])
+
+
 
 if __name__ == "__main__":
     unittest.main()

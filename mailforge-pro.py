@@ -421,6 +421,34 @@ def _finite_walk(value, path="data"):
 def _is_int(value):
     return isinstance(value, int) and not isinstance(value, bool)
 
+def _normalise_progress_lists(prog):
+    """One list per recipient (v2.2 L1): a confirmed send wins
+    over uncertainty, and uncertainty wins over a plain failure.
+    A v2.1 file can already hold a dual-listed address (certain
+    failure in run 1, send-phase disconnect on resume in run 2),
+    so loading normalises it instead of carrying it silently.
+    Within a list, duplicates are dropped, first occurrence kept."""
+    def _dedup(items):
+        seen = set()
+        out = []
+        for e in items or []:
+            if str(e).lower() not in seen:
+                seen.add(str(e).lower())
+                out.append(e)
+        return out
+    sent = _dedup(prog.get("sent_emails"))
+    sent_lower = {e.lower() for e in sent}
+    uncertain = [e for e in _dedup(prog.get("uncertain_emails"))
+                 if e.lower() not in sent_lower]
+    uncertain_lower = {e.lower() for e in uncertain}
+    failed = [e for e in _dedup(prog.get("failed_emails"))
+              if e.lower() not in sent_lower
+              and e.lower() not in uncertain_lower]
+    prog["sent_emails"] = sent
+    prog["uncertain_emails"] = uncertain
+    prog["failed_emails"] = failed
+
+
 def validate_data(loaded):
     """Deep-validate/normalise a loaded data dict (v1.5 A1: nested
     junk must be rejected BEFORE the file is replaced, a future
@@ -690,6 +718,10 @@ def validate_data(loaded):
                     if e.lower() not in _seen]
         else:
             _new_progress[_key] = prog
+        # v2.2 L1: a merged entry can still hold a dual-listed
+        # address (two keys, one list each) — normalise it here
+        # so no load path ever carries one.
+        _normalise_progress_lists(_new_progress[_key])
     base["campaign_progress"] = _new_progress
     suppression = loaded.get("suppression") or {}
     if not isinstance(suppression, dict) or not all(
@@ -6344,6 +6376,16 @@ class App(tk.Tk if tk is not None else object):
             key, dict(sent_emails=[], failed_emails=[],
                       uncertain_emails=[], list="", template=""))
         if uncertain:
+            # v2.2 L1: uncertainty supersedes a plain failure —
+            # a recipient must never sit in both lists at once
+            # (certain failure in run 1, disconnect on resume
+            # in run 2), or the resume prompt double-counts it.
+            failed_set = self._progress_set(key, "failed_emails")
+            if email.lower() in failed_set:
+                failed_set.discard(email.lower())
+                prog["failed_emails"] = [
+                    e for e in prog.get("failed_emails", [])
+                    if e.lower() != email.lower()]
             uncertain_set = self._progress_set(key, "uncertain_emails")
             if email.lower() not in uncertain_set:
                 uncertain_set.add(email.lower())
