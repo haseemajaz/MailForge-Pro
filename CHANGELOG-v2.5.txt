@@ -1,0 +1,86 @@
+MailForge Pro - Changelog
+Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
+==========================================================
+
+v2.5.0 (2026-12-17) - Analytics dialog gains the "Other"
+(paused) column, tooltips on three more clipped columns,
+cross-tab group name aligned
+----------------------------------------------------------------
+Implemented from the v2.5 improvement audit (A -> B -> C -> D).
+155 unit tests + ruff (bug-catching subsets) + GUI smoke with
+tab/dialog assertions (Ubuntu xvfb and Windows) in CI on
+Ubuntu/Windows/macOS x Python 3.9/3.12/3.13/3.14, now also on
+tag pushes. Data schema stays v3; v2.4 data loads unchanged.
+The feature surface is CONVERGED again after v2.5 (ninth
+confirmation): future cycles only on user demand,
+provider-limit changes, or Windows-acceptance findings. This
+is a small patch (roughly a quarter of v2.4), not a feature
+cycle. No High and no Medium was found in the v2.5 audit.
+
+A. CORRECTNESS - PAUSED RECIPIENTS VISIBLE PER GROUP
+- L1: v2.4 made the Analytics CSV export complete, but the
+  Analytics dialog tree had no "Other" column — a campaign
+  that auto-paused on its first contact (bad From address,
+  wrong SMTP password, all servers capped) showed a group row
+  of all zeros with rate "-", indistinguishable from a group
+  with no activity at all. The paused count only appeared in
+  the total label's aggregate and in the CSV's other column.
+  A new analytics_dialog_rows() helper mirrors the export
+  (same group order, same columns: group, name, sent, failed,
+  uncertain, skipped, other, rate), and the dialog's refill()
+  now uses it, so the two views cannot drift apart again.
+  The tree is 850 px wide (was 780) and still fits 900x600
+  with no horizontal scroll (asserted in the GUI smoke test).
+  Paused recipients are still excluded from the "Sent %"
+  denominator — they were never attempted, so they are not
+  attempts (10 sent + 10 paused still reads "100%", with the
+  pause disclosed per group in the new column).
+  Tests: a log with one paused-server-failing row for campaign
+  C shows other=1 on C's row; an all-paused campaign shows
+  other=2 instead of reading empty.
+
+B. HONESTY - VERIFICATION PASS FOR A
+- The v2.4 export tests, the new "Other" tests and the v2.2
+  analytics tests were re-run green together; no stored log
+  status and no analytics history changed — the dialog is a
+  new column only, and the stored row keeps its paused-*
+  status. The rate denominator still excludes "other",
+  confirmed by test. No new honesty defect was found this
+  cycle, so Bundle B is a verification pass with no code diff.
+
+C. VISUAL & POLISH
+- L2: three more clipped columns get the same width-aware
+  hover/selection tooltip v2.4 used for the log Error column:
+  log Subject (#4, 128 px — narrower than Error and the column
+  read first when scanning the log; a personalised subject
+  clips at ~18 chars), Templates Subject (#2, ~68 chars at
+  900x600) and Contacts Tags (#5, ~21 chars). One binding
+  each, reusing _bind_cell_tooltip() unchanged, plus a GUI
+  smoke assertion per tree (long Subject/Tags seeds).
+- L3: the export and the dialog disagreed on the cross-tab
+  group name — the dialog said "Campaign × variant", the
+  export "Campaign x variant". The export now uses the
+  dialog's "×" in both places, with a test that the two views
+  agree.
+- screenshot.png refreshed (Dashboard, 1024x768, light
+  theme) and all 9 tabs re-captured at 900x600 in light and
+  dark and read: no visual drift since v2.4. (Pre-existing,
+  out of scope: the Contacts tree still shows a horizontal
+  scrollbar at 900x600 — its columns total 890 px; the Tags
+  tooltip now covers the clipped text.)
+
+D. 2.5.0 CUT
+- Version 2.5.0 everywhere, deterministic zip from the single
+  packaging script (tools/package_release.py), tag-triggered CI
+  + draft release workflow unchanged.
+
+Deliberately NOT built (see the v2.5 audit for the reasons):
+IMAP bounce/unsubscribe processing, multi-language UI, DNS
+auto-verification, open/click tracking (never), multi-campaign
+queue, HTML editor, update checker, CLI mode, ruff style sweep,
+changing the stored log status for uncertain or paused rows,
+adding "other" to the "Sent %" denominator.
+
+Still unverified on a real Windows PC: live SMTP send and the
+Windows DPAPI password round-trip (WINDOWS-ACCEPTANCE.md).
+That remains the highest-value remaining item.
