@@ -4894,6 +4894,9 @@ class App(tk.Tk if tk is not None else object):
             ("country", "Country", 110, "w", True),
             ("tags", "Tags", 150, "w", True)])
         frame.pack(fill="both", expand=True, pady=8)
+        # v2.5 L2: Tags (150 px) clips at ~21 chars — a contact
+        # with several tags needs the hover/selection tooltip.
+        self._bind_cell_tooltip(self.contact_tree, "#5", "tags")
         self.contact_tree.bind("<<TreeviewSelect>>",
                                lambda e: self._update_button_states())
         bar = ttk.Frame(self.tab_contacts); bar.pack(fill="x")
@@ -5252,6 +5255,9 @@ class App(tk.Tk if tk is not None else object):
             ("subject", "Subject", 480, "w", True),
             ("format", "Format", 110, "w", False)])
         frame.pack(fill="both", expand=True)
+        # v2.5 L2: Subject stretches but still clips long subjects
+        # at 900x600 (~68 chars) — same hover/selection tooltip.
+        self._bind_cell_tooltip(self.tpl_tree, "#2", "subject")
         self.tpl_tree.bind("<<TreeviewSelect>>",
                            lambda e: self._update_button_states())
         self.tpl_empty = ttk.Label(
@@ -7613,6 +7619,10 @@ class App(tk.Tk if tk is not None else object):
         # reason was unreadable in-app (only via CSV export).
         # Same hover/selection tooltip as Limits Notes / SMTP Host.
         self._bind_cell_tooltip(self.log_tree, "#8", "error")
+        # v2.5 L2: the Subject column (128 px) is narrower than
+        # Error and the one read first when scanning the log —
+        # a personalised subject clips at ~18 chars.
+        self._bind_cell_tooltip(self.log_tree, "#4", "subject")
         self.log_empty = ttk.Label(
             self.tab_reports, style="Muted.TLabel",
             text="No emails logged yet — sent, failed and skipped "

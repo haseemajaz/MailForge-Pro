@@ -161,7 +161,9 @@ assert hosts and len(hosts[0]) > 17, \
 # the same hover/selection tooltip as Notes and Host.
 app.store.data["log"] = [dict(
     time="2026-12-17T10:00:00", server="Test",
-    email="a@example.com", subject="Hi", campaign="Friends",
+    email="a@example.com",
+    subject="Hi Sarah — your March invoice is ready, please review it today",
+    campaign="Friends",
     template="Hello", variant="", status="failed",
     error="Server closed the connection "
           f"({mf.UNCERTAIN_DELIVERY_NOTE})")]
@@ -174,6 +176,71 @@ errors = [app.log_tree.set(i, "error")
           for i in app.log_tree.get_children("")]
 assert errors and len(errors[0]) > 21, \
     "no long Error text for the tooltip to reveal"
+
+# v2.5 C: the log Subject column (128 px) clips at ~18 chars,
+# Templates Subject (~68 chars at 900x600) and Contacts Tags
+# (~21 chars) clip too — each gets the same tooltip.
+subjects = [app.log_tree.set(i, "subject")
+            for i in app.log_tree.get_children("")]
+assert subjects and len(subjects[0]) > 18, \
+    "no long Subject text for the tooltip to reveal"
+app.store.data["templates"].append(dict(
+    id="t2", name="Invoice",
+    subject="Your March invoice is ready — please review it and pay by Friday, thank you",
+    body="Hello {name}", format="Plain text"))
+app.store.data["lists"][0]["contacts"].append(dict(
+    email="b@example.com", name="B",
+    tags="vip, newsletter, march-promo, spring-sale"))
+app.refresh_all(); app.update()
+assert app.tpl_tree.bind("<Motion>"), \
+    "no hover tooltip bound on the Templates tree"
+assert app.tpl_tree.bind("<<TreeviewSelect>>"), \
+    "no selection tooltip bound on the Templates tree"
+tpl_subjects = [app.tpl_tree.set(i, "subject")
+                for i in app.tpl_tree.get_children("")]
+assert any(len(s) > 68 for s in tpl_subjects), \
+    "no long Template Subject for the tooltip to reveal"
+assert app.contact_tree.bind("<Motion>"), \
+    "no hover tooltip bound on the Contacts tree"
+assert app.contact_tree.bind("<<TreeviewSelect>>"), \
+    "no selection tooltip bound on the Contacts tree"
+tags = [app.contact_tree.set(i, "tags")
+        for i in app.contact_tree.get_children("")]
+assert any(len(t) > 21 for t in tags), \
+    "no long Tags text for the tooltip to reveal"
+
+# v2.5 A: the Analytics dialog shows paused ("other")
+# recipients per group, and the wider tree (850 px) still fits
+# 900x600 with no horizontal scroll.
+app.store.data["log"] = [dict(
+    time="2026-12-17T10:00:00", server="Test",
+    email="a@example.com", subject="Hi", campaign="Friends",
+    template="Hello", variant="", status="paused-server-failing",
+    error="all servers failing")]
+before = set(app.winfo_children())
+app._show_analytics(); app.update()
+new = [w for w in app.winfo_children() if w not in before]
+assert new, "Analytics dialog did not open"
+dlg = new[0]
+trees = [w for w in dlg.winfo_children()
+         if w.winfo_class() == "Treeview"]
+# The tree lives inside the frame packed in the dialog.
+if not trees:
+    frames = [w for w in dlg.winfo_children()
+              if w.winfo_class() == "TFrame"]
+    for f in frames:
+        trees += [w for w in f.winfo_children()
+                  if w.winfo_class() == "Treeview"]
+assert trees, "no tree in the Analytics dialog"
+atree = trees[0]
+assert "other" in atree["columns"], \
+    "no 'Other' column in the Analytics dialog"
+others = [atree.set(i, "other") for i in atree.get_children("")]
+assert "1" in others, \
+    "paused recipient not shown as Other in the Analytics dialog"
+assert atree.xview() == (0.0, 1.0), \
+    "Analytics dialog scrolls horizontally at 900x600"
+dlg.destroy(); app.update()
 
 app.destroy()
 print("GUI smoke OK: 9 tabs cycled, theme toggled, dialogs opened, "
