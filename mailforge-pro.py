@@ -1802,7 +1802,7 @@ def analytics_csv_rows(stats):
                  total["other"], analytics_rate(total)])
     for title, group in (
             ("Campaign", "by_campaign"),
-            ("Campaign x variant", "by_campaign_variant"),
+            ("Campaign × variant", "by_campaign_variant"),
             ("Template", "by_template"),
             ("A/B variant", "by_variant"),
             ("Server", "by_server")):
@@ -1816,6 +1816,38 @@ def analytics_csv_rows(stats):
             rows.append([title, csv_safe_cell(label), b["sent"],
                          b["failed"], b["uncertain"], b["skipped"],
                          b["other"], analytics_rate(b)])
+    return rows
+
+
+def analytics_dialog_rows(stats):
+    """Rows for the Analytics dialog tree (v2.5 L1): the dialog
+    must show every bucket the export already shows — before
+    v2.5 it had no "Other" column, so a campaign that
+    auto-paused on its first contact (bad From, wrong SMTP
+    password, all servers capped) showed a group row of all
+    zeros with rate "-", indistinguishable from no activity.
+    The columns mirror the CSV export (group, name, sent,
+    failed, uncertain, skipped, other, rate) in the same group
+    order, so the two views can be joined by eye. Paused rows
+    are never attempted, so analytics_rate() still excludes
+    "other" from the denominator — see the v2.5 audit."""
+    rows = []
+    for title, group in (
+            ("Campaign", "by_campaign"),
+            ("Campaign × variant", "by_campaign_variant"),
+            ("Template", "by_template"),
+            ("A/B variant", "by_variant"),
+            ("Server", "by_server")):
+        for key in sorted(stats[group], key=lambda k: str(
+                stats[group][k].get("label", k))):
+            b = stats[group][key]
+            label = b.get("label", key)
+            if group == "by_campaign_variant":
+                label = (f"{label} — variant "
+                         f"{b.get('variant','')}")
+            rows.append((title, label, b["sent"], b["failed"],
+                         b["uncertain"], b["skipped"], b["other"],
+                         analytics_rate(b)))
     return rows
 
 
@@ -7663,6 +7695,10 @@ class App(tk.Tk if tk is not None else object):
             ("failed", "Failed", 70, "e", False),
             ("uncertain", "Uncertain", 80, "e", False),
             ("skipped", "Skipped", 80, "e", False),
+            # v2.5 L1: "Other" (paused) per group — same position
+            # as the CSV export, after Skipped, before Sent %.
+            # Total width 850 (was 780), still fits 900x600.
+            ("other", "Other", 70, "e", False),
             ("rate", "Sent %", 70, "e", False)])
         frame.pack(fill="both", expand=True, padx=8, pady=8)
         total_label = ttk.Label(dlg, text="", style="Heading.TLabel")
@@ -7689,23 +7725,10 @@ class App(tk.Tk if tk is not None else object):
                 f"{total['skipped']} skipped, "
                 f"{total['other']} other/paused — "
                 f"Sent %: {analytics_rate(total)}"))
-            rows = []
-            for title, group in (
-                    ("Campaign", "by_campaign"),
-                    ("Campaign × variant", "by_campaign_variant"),
-                    ("Template", "by_template"),
-                    ("A/B variant", "by_variant"),
-                    ("Server", "by_server")):
-                for key in sorted(stats[group],
-                                  key=lambda k: str(
-                                      stats[group][k].get("label", k))):
-                    b = stats[group][key]
-                    label = b.get("label", key)
-                    if group == "by_campaign_variant":
-                        label = f"{label} — variant {b.get('variant','')}"
-                    rate = analytics_rate(b)
-                    rows.append((title, label, b["sent"], b["failed"],
-                                 b["uncertain"], b["skipped"], rate))
+            # v2.5 L1: rows come from analytics_dialog_rows so
+            # the dialog and the CSV export cannot drift apart
+            # again (the dialog used to drop the "Other" bucket).
+            rows = analytics_dialog_rows(stats)
             for i, row in enumerate(rows):
                 tree.insert("", "end", tags=(
                     "odd" if i % 2 else "even",), values=row)

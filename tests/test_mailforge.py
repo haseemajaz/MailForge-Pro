@@ -2892,5 +2892,82 @@ class TestBundleA24(TempStoreCase):
             "25%")
 
 
+class TestBundleA25(TempStoreCase):
+    """v2.5 Bundle A: L1 — paused ("other") recipients must be
+    visible per-group in the Analytics dialog, not only in the
+    CSV export and the total label. Tests first — all fail on
+    v2.4.0 (no analytics_dialog_rows helper exists; the dialog
+    tree has no "Other" column)."""
+
+    def _log_paused(self):
+        # Campaign C: 1 sent + 1 paused-server-failing (auto-
+        # pause on the first contact — bad From / wrong password).
+        # Campaign P: 2 paused-local-error rows, nothing else.
+        return [
+            dict(status="sent", campaign="C", template="T",
+                 variant="A", server="S"),
+            dict(status="paused-server-failing", campaign="C",
+                 template="T", variant="A", server="S",
+                 error="all servers failing"),
+            dict(status="paused-local-error", campaign="P",
+                 template="T", variant="A", server="S",
+                 error="bad From address"),
+            dict(status="paused-local-error", campaign="P",
+                 template="T", variant="A", server="S",
+                 error="bad From address"),
+        ]
+
+    def test_l1_paused_recipients_visible_per_group(self):
+        stats = mf.log_analytics(self._log_paused())
+        rows = mf.analytics_dialog_rows(stats)
+        # Columns: group, name, sent, failed, uncertain, skipped,
+        # other, rate — same order as the CSV export.
+        camp_c = [r for r in rows if r[0] == "Campaign"
+                  and r[1] == "C"]
+        self.assertEqual(len(camp_c), 1)
+        self.assertEqual(camp_c[0][6], 1)  # other = 1, not hidden
+        self.assertEqual(camp_c[0][2], 1)  # sent = 1
+        self.assertEqual(camp_c[0][7], "100%")  # rate excludes other
+
+    def test_l1_all_paused_campaign_not_empty(self):
+        stats = mf.log_analytics(self._log_paused())
+        rows = mf.analytics_dialog_rows(stats)
+        camp_p = [r for r in rows if r[0] == "Campaign"
+                  and r[1] == "P"]
+        self.assertEqual(len(camp_p), 1)
+        # Was all zeros with rate "-" — indistinguishable from a
+        # group with no activity at all. Now the pause shows.
+        self.assertEqual(camp_p[0][6], 2)
+        self.assertEqual(camp_p[0][7], "-")
+
+    def test_l1_rate_excludes_other(self):
+        # A paused recipient was never attempted, so it is not
+        # an attempt — 10 sent + 10 paused still reads "100%".
+        self.assertEqual(
+            mf.analytics_rate(dict(sent=10, failed=0, uncertain=0,
+                                   skipped=0, other=10)),
+            "100%")
+
+
+class TestBundleC25(TempStoreCase):
+    """v2.5 Bundle C: L3 — the export and the dialog must agree
+    on the cross-tab group name. Tests first — fails on v2.4.0
+    (the export writes "Campaign x variant", the dialog
+    "Campaign × variant")."""
+
+    def test_l3_cross_tab_group_name_matches(self):
+        log = [dict(status="sent", campaign="C", template="T",
+                    variant="B", server="S")]
+        stats = mf.log_analytics(log)
+        csv_rows = mf.analytics_csv_rows(stats)
+        dlg_rows = mf.analytics_dialog_rows(stats)
+        csv_titles = {r[0] for r in csv_rows[1:]}
+        dlg_titles = {r[0] for r in dlg_rows}
+        self.assertIn("Campaign × variant", csv_titles)
+        self.assertIn("Campaign × variant", dlg_titles)
+        self.assertNotIn("Campaign x variant", csv_titles)
+        self.assertNotIn("Campaign x variant", dlg_titles)
+
+
 if __name__ == "__main__":
     unittest.main()
