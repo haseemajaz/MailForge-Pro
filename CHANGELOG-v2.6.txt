@@ -1,0 +1,98 @@
+MailForge Pro - Changelog
+Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
+==========================================================
+
+v2.6.0 (2026-12-20) - One tooltip per tree, Contacts table fits
+900x600, tooltip sweep finished on every remaining text column
+----------------------------------------------------------------
+Implemented from the v2.6 improvement audit (A -> B -> C -> D).
+155 unit tests + ruff (bug-catching subsets) + GUI smoke with
+tab/dialog assertions (Ubuntu xvfb and Windows) in CI on
+Ubuntu/Windows/macOS x Python 3.9/3.12/3.13/3.14, now also on
+tag pushes. Data schema stays v3; v2.5 data loads unchanged.
+The feature surface is CONVERGED again after v2.6 (tenth
+confirmation): future cycles only on user demand,
+provider-limit changes, or Windows-acceptance findings. This
+is a small patch (roughly a quarter of v2.5), not a feature
+cycle. No High and no Medium was found in the v2.6 audit.
+
+A. CORRECTNESS - ONE TOOLTIP PER TREE
+- L1: _bind_cell_tooltip() used to create one private tip
+  window per call, so the log tree — which has had two
+  bindings since v2.5 (Subject #4 and Error #8) — showed two
+  overlapping tips on selection: <<TreeviewSelect>> fires
+  every handler bound with add="+", and each hide() destroyed
+  only its own window. Selecting a log row whose subject and
+  error both clip (the ordinary case for an uncertain
+  delivery) showed two Toplevel tips at once. The helper now
+  takes a column->key MAP — one binding set per tree, one
+  shared tip window — and the selection path shows at most
+  one tip: the first clipped column in map order. All six
+  existing call sites migrated to the map form (a single pair
+  is still accepted for convenience). Hover is unchanged:
+  the column under the cursor is looked up in the map.
+  Tests first: the GUI smoke test selects a log row with a
+  long subject AND a long error and asserts exactly one
+  tooltip Toplevel exists (it showed 2 before the fix), and
+  that the tip clears when the selection clears.
+
+B. HONESTY - VERIFICATION PASS FOR A
+- The v2.2-v2.5 analytics/tooltip unit tests and the new
+  one-tip smoke assertion were re-run green together; the
+  Bundle A diff touches no log_analytics, _mark_progress,
+  analytics_rate or log_row_tag line, so no stored log status
+  and no analytics history changed. The L4 probe outcome is
+  recorded in the helper's docstring: tree.column(c,
+  "width") already returns the LIVE stretched width (Limits
+  Notes reads 441 px, matching its bbox — not the configured
+  300 px), so a note that fits the displayed column does not
+  over-trigger and the hover threshold needs no bbox switch.
+  No new honesty defect was found this cycle, so Bundle B is
+  a verification pass with no code diff.
+
+C. VISUAL & POLISH
+- L2: the Contacts table was the one table that still
+  scrolled horizontally at 900x600 — its columns totalled
+  890 px. Narrowed to 810 px total (Email 260, Name 160,
+  Company 150, Country 100, Tags 140). The smoke test now
+  runs the whole pass at the 900x600 minimum from the start
+  and asserts xview == (0.0, 1.0) for Contacts: that matters,
+  because stretch columns laid out wide at 1080x720 shrink
+  proportionally on resize, so the check passed vacuously
+  without it (proven by probe: a fresh 900x600 layout gave
+  xview (0.0, 0.94) with the old widths).
+- L3: every remaining text column is bound through the
+  refactored map helper — log Email (#3), Server (#2) and
+  Campaign (#5); SMTP Name (#1), Username (#3) and Health
+  (#9); Contacts Email (#1), Name (#2), Company (#3) and
+  Country (#4); Templates Name (#1); Analytics dialog Name
+  (#2, which had no tooltip binding at all before) — plus a
+  GUI smoke assertion per tree. Analytics Group and Limits
+  Provider deliberately not bound: their values are short
+  and never clip (checked in the audit).
+- screenshot.png refreshed (Dashboard, 1024x768, light
+  theme) and all 9 tabs re-captured at 900x600 in light and
+  dark and read: no visual drift since v2.5. (Pre-existing,
+  out of scope: _make_tree always renders the horizontal
+  scrollbar track under every table, even when xview is
+  (0.0, 1.0) and nothing scrolls; the Templates "Fallbacks"
+  label is clipped at the window's right edge in both
+  themes.)
+
+D. 2.6.0 CUT
+- Version 2.6.0 everywhere, deterministic zip from the single
+  packaging script (tools/package_release.py), tag-triggered CI
+  + draft release workflow unchanged.
+
+Deliberately NOT built (see the v2.6 audit for the reasons):
+IMAP bounce/unsubscribe processing, multi-language UI, DNS
+auto-verification, open/click tracking (never), multi-campaign
+queue, HTML editor, update checker, CLI mode, ruff style sweep,
+changing the stored log status for uncertain or paused rows,
+adding "other" to the "Sent %" denominator, binding the
+Analytics Group or Limits Provider columns, a double-click
+log-row detail view.
+
+Still unverified on a real Windows PC: live SMTP send and the
+Windows DPAPI password round-trip (WINDOWS-ACCEPTANCE.md).
+That remains the highest-value remaining item.
