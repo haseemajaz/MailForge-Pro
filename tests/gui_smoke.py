@@ -18,6 +18,12 @@ mf.DATA_FILE = os.path.join(tmp, "mailforge_data.json")
 mf.LEGACY_DATA_FILE = os.path.join(tmp, "atlas_data.json")
 app = mf.App()
 app.update_idletasks(); app.update()
+# v2.6 C: run the whole smoke pass at the 900x600 minimum —
+# the app opens at 1080x720, and stretch columns laid out wide
+# then shrink proportionally on resize, so a horizontal-scroll
+# check done after shrinking passes vacuously. At a fresh
+# 900x600 layout the old Contacts widths give xview (0.0, 0.94).
+app.geometry("900x600"); app.update_idletasks(); app.update()
 
 # 9 tabs, each with content.
 tabs = app.nb.tabs()
@@ -209,7 +215,76 @@ tags = [app.contact_tree.set(i, "tags")
 assert any(len(t) > 21 for t in tags), \
     "no long Tags text for the tooltip to reveal"
 
-# v2.5 A: the Analytics dialog shows paused ("other")
+# v2.6 A: one tip per tree — the log row seeded above has BOTH a
+# long Subject and a long Error, so selecting it must show exactly
+# one tooltip window, not one per binding (the v2.4/v2.5 defect:
+# each _bind_cell_tooltip call kept its own private tip).
+log_row = app.log_tree.get_children("")[0]
+app.log_tree.selection_set(log_row)
+app.log_tree.event_generate("<<TreeviewSelect>>")
+app.update()
+tips = [w for w in app.log_tree.winfo_children()
+        if w.winfo_class() == "Toplevel"]
+assert len(tips) == 1, \
+    f"selecting a log row with long subject AND error showed " \
+    f"{len(tips)} tooltip windows, expected exactly 1"
+# The tip must go away when the selection is cleared.
+app.log_tree.selection_remove(log_row)
+app.log_tree.event_generate("<<TreeviewSelect>>")
+app.update()
+assert not [w for w in app.log_tree.winfo_children()
+            if w.winfo_class() == "Toplevel"], \
+    "tooltip lingered after the log selection was cleared"
+
+# v2.6 C: the remaining text columns are bound through the same
+# one-tip-per-tree helper — log Email/Server/Campaign, SMTP
+# Name/Username/Health, Contacts Email/Name/Company/Country,
+# Templates Name, Analytics dialog Name.
+for tree, label in (
+        (app.log_tree, "log"), (app.srv_tree, "SMTP"),
+        (app.contact_tree, "Contacts"), (app.tpl_tree, "Templates")):
+    assert tree.bind("<Motion>"), \
+        f"no hover tooltip bound on the {label} tree"
+    assert tree.bind("<<TreeviewSelect>>"), \
+        f"no selection tooltip bound on the {label} tree"
+emails = [app.log_tree.set(i, "email")
+          for i in app.log_tree.get_children("")]
+# Seed a long address in the displayed row (the stored row's
+# address is short) so the Email tooltip has text to reveal.
+app.log_tree.set(log_row, "email",
+                 "alexandra.montgomery@example-company.com")
+emails = [app.log_tree.set(i, "email")
+          for i in app.log_tree.get_children("")]
+assert emails and len(emails[0]) > 21, \
+    "no long Email text for the log tooltip to reveal"
+servers = [app.log_tree.set(i, "server")
+           for i in app.log_tree.get_children("")]
+assert servers, "no Server text in the log"
+srv_row = app.srv_tree.get_children("")[0]
+app.srv_tree.set(srv_row, "user",
+                 "alexandra.montgomery@example.com")
+usernames = [app.srv_tree.set(i, "user")
+             for i in app.srv_tree.get_children("")]
+assert usernames and len(usernames[0]) > 17, \
+    "no long Username text for the SMTP tooltip to reveal"
+healths = [app.srv_tree.set(i, "health")
+           for i in app.srv_tree.get_children("")]
+assert healths, "no Health text in the SMTP tree"
+contact_row = app.contact_tree.get_children("")[0]
+app.contact_tree.set(contact_row, "name",
+                     "Alexandra Montgomery-Wright")
+names = [app.contact_tree.set(i, "name")
+         for i in app.contact_tree.get_children("")]
+assert names and len(names[0]) > 22, \
+    "no long Name text for the Contacts tooltip to reveal"
+
+# v2.6 C: the Contacts table (890 px) was the one table that
+# still scrolled horizontally at 900x600 — narrowed to ~810 px.
+# (The window was shrunk to 900x600 at the top of this file,
+# before any tab was laid out, so this check is real.)
+app.nb.select(app.tab_contacts); app.update()
+assert app.contact_tree.xview() == (0.0, 1.0), \
+    "Contacts table still scrolls horizontally at 900x600"
 # recipients per group, and the wider tree (850 px) still fits
 # 900x600 with no horizontal scroll.
 app.store.data["log"] = [dict(
@@ -240,6 +315,12 @@ assert "1" in others, \
     "paused recipient not shown as Other in the Analytics dialog"
 assert atree.xview() == (0.0, 1.0), \
     "Analytics dialog scrolls horizontally at 900x600"
+# v2.6 C: the dialog's Name column (240 px) clips long campaign
+# names, and the dialog had no tooltip binding at all before.
+assert atree.bind("<Motion>"), \
+    "no hover tooltip bound on the Analytics dialog tree"
+assert atree.bind("<<TreeviewSelect>>"), \
+    "no selection tooltip bound on the Analytics dialog tree"
 dlg.destroy(); app.update()
 
 app.destroy()

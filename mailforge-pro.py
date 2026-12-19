@@ -4094,24 +4094,40 @@ class App(tk.Tk if tk is not None else object):
         widget.bind("<Leave>", hide, add="+")
         return widget
 
-    def _bind_cell_tooltip(self, tree, column="#5", key="notes"):
-        """Hover tooltip for a clipped Treeview cell (v2.2 C, v2.3 L3):
-        Treeview clips long text inside its cell and cannot wrap,
-        so the full text is shown on hover (and on selection) when
-        it is actually too long to fit the cell — the threshold is
-        the column's live width (cell_text_fits), not a fixed char
-        count, so the stretched Notes column (~390 px at 900x600)
-        and the narrow SMTP Host column (120 px) both behave.
-        The table itself stays narrow enough for 900x600.
+    def _bind_cell_tooltip(self, tree, columns, key=None):
+        """Hover tooltip for clipped Treeview cells (v2.2 C, v2.3 L3,
+        v2.6 L1): Treeview clips long text inside its cell and
+        cannot wrap, so the full text is shown on hover (and on
+        selection) when it is actually too long to fit the cell —
+        the threshold is the column's live width
+        (cell_text_fits), not a fixed char count, so the stretched
+        Notes column (~390 px at 900x600) and the narrow SMTP Host
+        column (120 px) both behave. The table itself stays narrow
+        enough for 900x600.
         v2.3 L3: the tip hides on tab change / focus-out, and the
         bottom-edge clamp uses the tip's real height after packing,
-        so a very long note cannot run past the screen edge."""
-        tip = {"win": None, "row": None}
+        so a very long note cannot run past the screen edge.
+        v2.6 L1: `columns` is a column->key MAP, not one pair —
+        one binding set per tree, ONE shared tip window. The old
+        shape bound one private tip per call, so a tree with two
+        bindings (the log tree: Subject + Error) showed two
+        overlapping tips on selection, because <<TreeviewSelect>>
+        fires every handler bound with add="+" and each hide()
+        destroyed only its own window. Now the selection path
+        shows at most one tip: the first clipped column in map
+        order. A single pair is still accepted for convenience
+        (_bind_cell_tooltip(tree, "#5", "notes"))."""
+        if isinstance(columns, dict):
+            mapping = dict(columns)
+        else:
+            mapping = {columns: key}
+        tip = {"win": None, "row": None, "column": None}
         def hide(_event=None):
             if tip["win"] is not None:
                 tip["win"].destroy()
                 tip["win"] = None
             tip["row"] = None
+            tip["column"] = None
         def show_at(text, x, y):
             hide()
             win = tk.Toplevel(tree)
@@ -4128,35 +4144,44 @@ class App(tk.Tk if tk is not None else object):
             tip["win"] = win
         def show(event):
             row = tree.identify_row(event.y)
-            if tree.identify_column(event.x) != column or not row:
+            column = tree.identify_column(event.x)
+            if column not in mapping or not row:
                 hide()
                 return
-            text = tree.set(row, key)
+            text = tree.set(row, mapping[column])
             if not text or cell_text_fits(
                     text, tree.column(column, "width")):
                 hide()
                 return
-            if tip["row"] == row and tip["win"] is not None:
+            if (tip["row"] == row and tip["column"] == column
+                    and tip["win"] is not None):
                 return
             tip["row"] = row
+            tip["column"] = column
             show_at(text, event.x_root + 12, event.y_root + 16)
         def show_selected(_event=None):
             sel = tree.selection()
             if not sel:
                 hide()
                 return
-            text = tree.set(sel[0], key)
-            if not text or cell_text_fits(
-                    text, tree.column(column, "width")):
-                hide()
+            row = sel[0]
+            # v2.6 L1: one shared tip — the first clipped column
+            # in map order wins; a second binding can no longer
+            # stack another tip on top of it.
+            for column, key in mapping.items():
+                text = tree.set(row, key)
+                if not text or cell_text_fits(
+                        text, tree.column(column, "width")):
+                    continue
+                box = tree.bbox(row, column)
+                if not box:
+                    continue
+                tip["row"] = row
+                tip["column"] = column
+                show_at(text, tree.winfo_rootx() + box[0] + 12,
+                        tree.winfo_rooty() + box[1] + box[3] + 4)
                 return
-            box = tree.bbox(sel[0], column)
-            if not box:
-                hide()
-                return
-            tip["row"] = sel[0]
-            show_at(text, tree.winfo_rootx() + box[0] + 12,
-                    tree.winfo_rooty() + box[1] + box[3] + 4)
+            hide()
         tree.bind("<Motion>", show, add="+")
         tree.bind("<Leave>", hide, add="+")
         tree.bind("<ButtonPress>", hide, add="+")
@@ -4652,7 +4677,8 @@ class App(tk.Tk if tk is not None else object):
         # v2.3 L3: the Host column (120 px) clips long hostnames
         # with no tooltip — same hover/selection helper as the
         # Limits Notes column, width-aware.
-        self._bind_cell_tooltip(self.srv_tree, "#2", "host")
+        # v2.6 L1: column->key map, one shared tip per tree.
+        self._bind_cell_tooltip(self.srv_tree, {"#2": "host"})
         self.srv_empty = ttk.Label(
             self.tab_smtp, style="Muted.TLabel",
             text="No servers yet — click Add server to add your first "
@@ -4896,7 +4922,8 @@ class App(tk.Tk if tk is not None else object):
         frame.pack(fill="both", expand=True, pady=8)
         # v2.5 L2: Tags (150 px) clips at ~21 chars — a contact
         # with several tags needs the hover/selection tooltip.
-        self._bind_cell_tooltip(self.contact_tree, "#5", "tags")
+        # v2.6 L1: column->key map, one shared tip per tree.
+        self._bind_cell_tooltip(self.contact_tree, {"#5": "tags"})
         self.contact_tree.bind("<<TreeviewSelect>>",
                                lambda e: self._update_button_states())
         bar = ttk.Frame(self.tab_contacts); bar.pack(fill="x")
@@ -5257,7 +5284,8 @@ class App(tk.Tk if tk is not None else object):
         frame.pack(fill="both", expand=True)
         # v2.5 L2: Subject stretches but still clips long subjects
         # at 900x600 (~68 chars) — same hover/selection tooltip.
-        self._bind_cell_tooltip(self.tpl_tree, "#2", "subject")
+        # v2.6 L1: column->key map, one shared tip per tree.
+        self._bind_cell_tooltip(self.tpl_tree, {"#2": "subject"})
         self.tpl_tree.bind("<<TreeviewSelect>>",
                            lambda e: self._update_button_states())
         self.tpl_empty = ttk.Label(
@@ -7569,7 +7597,8 @@ class App(tk.Tk if tk is not None else object):
         # v2.2 C: long Notes text is clipped in its cell —
         # show the full text as a hover/selection tooltip.
         # v2.3 L3: same helper, width-aware threshold.
-        self._bind_cell_tooltip(tree, "#5", "notes")
+        # v2.6 L1: column->key map, one shared tip per tree.
+        self._bind_cell_tooltip(tree, {"#5": "notes"})
         for i, p in enumerate(PROVIDERS):
             tree.insert("", "end", tags=("odd" if i % 2 else "even",),
                         values=(
@@ -7617,12 +7646,13 @@ class App(tk.Tk if tk is not None else object):
         # v2.4 L2: the Error column (148 px) clips long text — the
         # uncertain note alone is ~110 chars, so the amber flag's
         # reason was unreadable in-app (only via CSV export).
-        # Same hover/selection tooltip as Limits Notes / SMTP Host.
-        self._bind_cell_tooltip(self.log_tree, "#8", "error")
         # v2.5 L2: the Subject column (128 px) is narrower than
         # Error and the one read first when scanning the log —
         # a personalised subject clips at ~18 chars.
-        self._bind_cell_tooltip(self.log_tree, "#4", "subject")
+        # v2.6 L1: ONE map for both columns — two separate calls
+        # used to show two overlapping tips on selection.
+        self._bind_cell_tooltip(self.log_tree,
+                                {"#4": "subject", "#8": "error"})
         self.log_empty = ttk.Label(
             self.tab_reports, style="Muted.TLabel",
             text="No emails logged yet — sent, failed and skipped "
