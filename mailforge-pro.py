@@ -4116,7 +4116,13 @@ class App(tk.Tk if tk is not None else object):
         destroyed only its own window. Now the selection path
         shows at most one tip: the first clipped column in map
         order. A single pair is still accepted for convenience
-        (_bind_cell_tooltip(tree, "#5", "notes"))."""
+        (_bind_cell_tooltip(tree, "#5", "notes")).
+        v2.6 L4 probe (recorded, no change): tree.column(c,
+        "width") already returns the LIVE stretched width
+        (Limits Notes reads 441 px, matching its bbox — not the
+        configured 300 px), so a note that fits the displayed
+        column does not over-trigger; the hover threshold needs
+        no bbox switch."""
         if isinstance(columns, dict):
             mapping = dict(columns)
         else:
@@ -4678,7 +4684,10 @@ class App(tk.Tk if tk is not None else object):
         # with no tooltip — same hover/selection helper as the
         # Limits Notes column, width-aware.
         # v2.6 L1: column->key map, one shared tip per tree.
-        self._bind_cell_tooltip(self.srv_tree, {"#2": "host"})
+        # v2.6 L3: Name, Username and Health clip too.
+        self._bind_cell_tooltip(self.srv_tree, {
+            "#1": "name", "#2": "host", "#3": "user",
+            "#9": "health"})
         self.srv_empty = ttk.Label(
             self.tab_smtp, style="Muted.TLabel",
             text="No servers yet — click Add server to add your first "
@@ -4915,15 +4924,20 @@ class App(tk.Tk if tk is not None else object):
             "<KeyRelease>", lambda e: self._debounce(
                 "_contact_search_job", self._show_contacts))
         frame, self.contact_tree = self._make_tree(self.tab_contacts, [
-            ("email", "Email", 280, "w", True), ("name", "Name", 180, "w", True),
-            ("company", "Company", 170, "w", True),
-            ("country", "Country", 110, "w", True),
-            ("tags", "Tags", 150, "w", True)])
+            ("email", "Email", 260, "w", True), ("name", "Name", 160, "w", True),
+            ("company", "Company", 150, "w", True),
+            ("country", "Country", 100, "w", True),
+            ("tags", "Tags", 140, "w", True)])
         frame.pack(fill="both", expand=True, pady=8)
         # v2.5 L2: Tags (150 px) clips at ~21 chars — a contact
         # with several tags needs the hover/selection tooltip.
         # v2.6 L1: column->key map, one shared tip per tree.
-        self._bind_cell_tooltip(self.contact_tree, {"#5": "tags"})
+        # v2.6 L2: columns total 810 px (was 890), so the table
+        # fits 900x600 with no horizontal scrollbar.
+        # v2.6 L3: every remaining text column is bound too.
+        self._bind_cell_tooltip(self.contact_tree, {
+            "#1": "email", "#2": "name", "#3": "company",
+            "#4": "country", "#5": "tags"})
         self.contact_tree.bind("<<TreeviewSelect>>",
                                lambda e: self._update_button_states())
         bar = ttk.Frame(self.tab_contacts); bar.pack(fill="x")
@@ -5285,7 +5299,9 @@ class App(tk.Tk if tk is not None else object):
         # v2.5 L2: Subject stretches but still clips long subjects
         # at 900x600 (~68 chars) — same hover/selection tooltip.
         # v2.6 L1: column->key map, one shared tip per tree.
-        self._bind_cell_tooltip(self.tpl_tree, {"#2": "subject"})
+        # v2.6 L3: long template names clip too.
+        self._bind_cell_tooltip(self.tpl_tree,
+                                {"#1": "name", "#2": "subject"})
         self.tpl_tree.bind("<<TreeviewSelect>>",
                            lambda e: self._update_button_states())
         self.tpl_empty = ttk.Label(
@@ -7651,8 +7667,11 @@ class App(tk.Tk if tk is not None else object):
         # a personalised subject clips at ~18 chars.
         # v2.6 L1: ONE map for both columns — two separate calls
         # used to show two overlapping tips on selection.
-        self._bind_cell_tooltip(self.log_tree,
-                                {"#4": "subject", "#8": "error"})
+        # v2.6 L3: Email (most real addresses clip at ~21 chars),
+        # Server and Campaign complete the sweep.
+        self._bind_cell_tooltip(self.log_tree, {
+            "#2": "server", "#3": "email", "#4": "subject",
+            "#5": "campaign", "#8": "error"})
         self.log_empty = ttk.Label(
             self.tab_reports, style="Muted.TLabel",
             text="No emails logged yet — sent, failed and skipped "
@@ -7741,6 +7760,10 @@ class App(tk.Tk if tk is not None else object):
             ("other", "Other", 70, "e", False),
             ("rate", "Sent %", 70, "e", False)])
         frame.pack(fill="both", expand=True, padx=8, pady=8)
+        # v2.6 L3: long campaign names clip in the 240 px Name
+        # column, and the dialog had no tooltip binding at all
+        # before — same one-tip-per-tree helper as the tabs.
+        self._bind_cell_tooltip(tree, {"#2": "name"})
         total_label = ttk.Label(dlg, text="", style="Heading.TLabel")
         total_label.pack(anchor="w", padx=8)
         def refill():
