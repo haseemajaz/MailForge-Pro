@@ -1,0 +1,113 @@
+MailForge Pro - Changelog
+Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
+==========================================================
+
+v2.7.0 (2026-12-20) - Scrollbar auto-hide, Templates Fallbacks
+label fits
+----------------------------------------------------------------
+Implemented from the v2.7 improvement audit (A -> B -> C -> D).
+155 unit tests + ruff (bug-catching subsets) + GUI smoke with
+tab/dialog assertions (Ubuntu xvfb and Windows) in CI on
+Ubuntu/Windows/macOS x Python 3.9/3.12/3.13/3.14, now also on
+tag pushes. Data schema stays v3; v2.6 data loads unchanged.
+The feature surface is CONVERGED again after v2.7 (eleventh
+confirmation): future cycles only on user demand,
+provider-limit changes, or Windows-acceptance findings. This
+is a small patch (smaller than v2.6), not a feature cycle. No
+High and no Medium was found in the v2.7 audit. Both
+headliners were already flagged in writing by the v2.6
+implementation itself.
+
+A. CORRECTNESS - SCROLLBAR AUTO-HIDE
+- L1: _make_tree() always gridded both scrollbars with plain
+  set callbacks, so a complete view still drew a grey trough
+  under every table and down its right edge. That is now the
+  state of all seven _make_tree trees, because v2.6 finished
+  making every table fit 900x600, so the horizontal bar was
+  dead chrome on all of them, and the vertical bar whenever a
+  tree held fewer than its 12 visible rows. A new module-level
+  helper _autohide_scrollbar() grids a bar only while its
+  view is incomplete (float(first) > 0 or float(last) < 1)
+  and grid_remove()s it otherwise — grid() with no arguments
+  restores the previous grid options — wired as the
+  yscrollcommand/xscrollcommand of every _make_tree tree and
+  of the suppression-centre Text widget (wrap="none"), and
+  invoked once after first layout (after_idle, guarded by
+  winfo_exists) so the initial state is right. Hiding the
+  vertical bar widens the tree by ~17 px, which only helps
+  the 900x600 fit. Tests first: the GUI smoke test asserts
+  the Contacts horizontal and vertical bars are not mapped
+  with a complete view at 900x600, asserts a bar appears on
+  genuine overflow (a temp tree with a 2,000 px column and
+  20 rows), and asserts the same pair on the blacklist Text
+  (hidden on a short list, horizontal bar appears on a
+  300-char line). The defect reproduced before the fix: the
+  new assertion failed on the v2.6 tree with the horizontal
+  track still drawn. One test-harness catch, fixed openly:
+  cget("orient") on a ttk Scrollbar returns a Tcl index
+  object, not a plain string, so the orient comparison never
+  matched — the helper now compares str(cget("orient")).
+  The existing xview == (0.0, 1.0) assertions were re-checked
+  after the layout shift and still hold.
+
+B. HONESTY - VERIFICATION PASS FOR A
+- The v2.2-v2.6 analytics/tooltip unit tests and the new
+  scrollbar smoke assertions were re-run green together; the
+  Bundle A diff touches no log_analytics, _mark_progress,
+  analytics_rate or log_row_tag line, so no stored log status
+  and no analytics history changed. The L3 probe outcome is
+  recorded here and in the implementation report: the
+  Campaign "Send window" suffix label does NOT reproduce —
+  its right edge sits at 720 of 900 px at 900x600 — so it
+  was left as-is, with the smoke assertion kept as a
+  regression guard. No new honesty defect was found this
+  cycle, so Bundle B is a verification pass with no code
+  diff.
+
+C. VISUAL & POLISH
+- L2: the Templates "Fallbacks" hint was packed side="left"
+  into the second button row after four buttons, as a plain
+  label with no wraplength, so at 900x600 it ran past the
+  tab's right edge and its tail was cut off on Windows, in
+  both themes (as the v2.6 screenshots showed). It now lives
+  on its own row as a _wrap_label — the exact pattern already
+  used one line below it for the Placeholders hint, whose
+  wraplength follows the window width. No text change. A
+  smoke assertion checks its right edge sits inside the
+  window at 900x600. (Under xvfb's Linux fonts the old layout
+  measured 870 of 900 px and already fit, so the fix is
+  driven by the Windows screenshot evidence, not by a
+  failure on this platform; the assertion guards against
+  regression on wider fonts.)
+- screenshot.png refreshed (Dashboard, 1024x768, light
+  theme) and all 9 tabs re-captured at 900x600 in light and
+  dark and read: no visual drift since v2.6. The Limits
+  table (15 rows) correctly still shows its vertical bar on
+  genuine overflow, and the Reports log keeps its amber
+  uncertain row. (Pre-existing, out of scope, observed while
+  reading the captures: the Contacts "2 contacts" count
+  label is half-clipped at the bottom edge at 900x600 in
+  both themes — the tab's content is slightly taller than
+  the window. The black X marks in the captures are the X11
+  mouse cursor, not UI defects.)
+
+D. 2.7.0 CUT
+- Version 2.7.0 everywhere, deterministic zip from the single
+  packaging script (tools/package_release.py), tag-triggered CI
+  + draft release workflow unchanged.
+
+Deliberately NOT built (see the v2.7 audit for the reasons):
+IMAP bounce/unsubscribe processing, multi-language UI, DNS
+auto-verification, open/click tracking (never), multi-campaign
+queue, HTML editor, update checker, CLI mode, ruff style sweep,
+changing the stored log status for uncertain or paused rows,
+adding "other" to the "Sent %" denominator, binding the
+Analytics Group, Limits Provider, log Variant, Templates
+Format or SMTP numeric columns (values are short — checked,
+no clip), measuring real font widths in cell_text_fits
+(deliberately kept approximation), a double-click log-row
+detail view.
+
+Still unverified on a real Windows PC: live SMTP send and the
+Windows DPAPI password round-trip (WINDOWS-ACCEPTANCE.md).
+That remains the highest-value remaining item.
