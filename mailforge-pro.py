@@ -5358,9 +5358,14 @@ class App(tk.Tk if tk is not None else object):
                            ("Export…", self._export_template)]:
             ttk.Button(bar2, text=label, command=cmd).pack(
                 side="left", padx=(0, 6))
-        ttk.Label(bar2, style="Muted.TLabel", text=(
+        # v2.7 L2: the Fallbacks hint was clipped at the window's
+        # right edge at 900x600, packed after four buttons with no
+        # wraplength — its own wrapped row, the pattern already used
+        # below for the Placeholders hint. No text change.
+        self._wrap_label(
+            self.tab_templates,
             "Fallbacks: {name:friend} uses 'friend' when the field "
-            "is empty.")).pack(side="left", padx=8)
+            "is empty.").pack(anchor="w", fill="x", pady=(6, 0))
         self._wrap_label(
             self.tab_templates,
             "Placeholders: {name} {email} {company} {city} {country} "
