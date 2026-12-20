@@ -5,6 +5,7 @@ No sending, temp data."""
 import importlib.util
 import os
 import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 spec = importlib.util.spec_from_file_location(
@@ -344,9 +345,22 @@ oframe.pack(fill="both", expand=True); app.update()
 obars = _bars(otree)
 assert _bar(obars, "horizontal").winfo_ismapped(), \
     "horizontal bar did not appear on genuine overflow"
-for i in range(20):
+# v2.7 fix: 20 rows was only a 1-row overflow on Linux (19 of 20
+# visible at 900x600, yview last 0.952) and no overflow at all on
+# Windows, where rows are shorter — the bar was correctly hidden
+# there and the assertion failed. 100 rows overflows on every
+# platform (yview last ~0.2 at 900x600). The settle loop covers
+# the second half of the same failure: on Windows the scrollcommand
+# that grids the bar is delivered with the paint/idle pass, which
+# a single update() can return before — the bar must still appear
+# within the window, or the assertion fails as before.
+for i in range(100):
     otree.insert("", "end", values=(f"row {i}",))
-app.update()
+for _ in range(40):
+    if _bar(obars, "vertical").winfo_ismapped():
+        break
+    app.update()
+    time.sleep(0.05)
 assert _bar(obars, "vertical").winfo_ismapped(), \
     "vertical bar did not appear on genuine overflow"
 oframe.destroy(); app.update()
