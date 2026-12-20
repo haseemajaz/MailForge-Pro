@@ -323,6 +323,72 @@ assert atree.bind("<<TreeviewSelect>>"), \
     "no selection tooltip bound on the Analytics dialog tree"
 dlg.destroy(); app.update()
 
+# v2.7 A: dead scrollbar tracks — a bar must hide when its view
+# is complete, and appear when content genuinely overflows.
+def _bars(widget):
+    return [w for w in widget.master.winfo_children()
+            if w.winfo_class() == "TScrollbar"]
+def _bar(bars, orient):
+    # cget("orient") returns a Tcl index object, not a plain str.
+    return [b for b in bars if str(b.cget("orient")) == orient][0]
+app.nb.select(app.tab_contacts); app.update()
+cbars = _bars(app.contact_tree)
+assert not _bar(cbars, "horizontal").winfo_ismapped(), \
+    "Contacts horizontal scrollbar track drawn with a complete view"
+assert not _bar(cbars, "vertical").winfo_ismapped(), \
+    "Contacts vertical scrollbar track drawn with a complete view"
+app.nb.select(app.tab_dash); app.update()
+oframe, otree = app._make_tree(app.tab_dash, [
+    ("a", "A", 2000, "w", False)])
+oframe.pack(fill="both", expand=True); app.update()
+obars = _bars(otree)
+assert _bar(obars, "horizontal").winfo_ismapped(), \
+    "horizontal bar did not appear on genuine overflow"
+for i in range(20):
+    otree.insert("", "end", values=(f"row {i}",))
+app.update()
+assert _bar(obars, "vertical").winfo_ismapped(), \
+    "vertical bar did not appear on genuine overflow"
+oframe.destroy(); app.update()
+# Same pair on the suppression-centre Text widget.
+app.nb.select(app.tab_black); app.update()
+bbars = _bars(app.black_text)
+assert not _bar(bbars, "horizontal").winfo_ismapped(), \
+    "blacklist horizontal scrollbar track drawn with a complete view"
+assert not _bar(bbars, "vertical").winfo_ismapped(), \
+    "blacklist vertical scrollbar track drawn with a complete view"
+app.black_text.insert("end", "x" * 300 + "\n"); app.update()
+assert _bar(bbars, "horizontal").winfo_ismapped(), \
+    "blacklist horizontal bar did not appear on a long line"
+
+# v2.7 C: the Templates "Fallbacks" hint was clipped at the
+# window's right edge at 900x600 — it now lives on its own
+# wrapped row, so its right edge must sit inside the window.
+def _find_label(root, text):
+    for w in root.winfo_children():
+        if w.winfo_class() in ("TLabel", "Label") and \
+                text in w.cget("text"):
+            return w
+        found = _find_label(w, text)
+        if found is not None:
+            return found
+    return None
+app.nb.select(app.tab_templates); app.update()
+fb = _find_label(app.tab_templates, "Fallbacks:")
+assert fb is not None, "Fallbacks hint not found on Templates tab"
+assert fb.winfo_rootx() + fb.winfo_width() <= \
+    app.winfo_rootx() + app.winfo_width(), \
+    "Fallbacks hint still clipped past the window's right edge"
+# v2.7 L3 probe: the Campaign "Send window" suffix label uses
+# the same side="left" pattern — assert it fits at 900x600;
+# if this fails the implementation fixes it the same way.
+app.nb.select(app.tab_send); app.update()
+suffix = _find_label(app.tab_send, "blank = any time")
+assert suffix is not None, "Send window suffix not found"
+assert suffix.winfo_rootx() + suffix.winfo_width() <= \
+    app.winfo_rootx() + app.winfo_width(), \
+    "Send window suffix clipped past the window's right edge"
+
 app.destroy()
 print("GUI smoke OK: 9 tabs cycled, theme toggled, dialogs opened, "
       "sort stable, trees populated, store swap clears progress cache")

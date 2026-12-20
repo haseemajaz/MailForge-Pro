@@ -826,6 +826,19 @@ def _log_row_recipients(row):
         return 1
 
 
+def _autohide_scrollbar(bar, first, last):
+    """v2.7 A: grid a scrollbar only while its view is incomplete.
+    A ttk Scrollbar whose view is complete still draws its trough
+    as a dead grey strip, so a fitting table showed a track under
+    every table and down its right edge. grid() with no arguments
+    restores the bar's previous grid options."""
+    bar.set(first, last)
+    if float(first) > 0 or float(last) < 1:
+        bar.grid()
+    else:
+        bar.grid_remove()
+
+
 class Store:
     def __init__(self):
         self.data = empty_data()
@@ -3957,10 +3970,22 @@ class App(tk.Tk if tk is not None else object):
                         stretch=stretch)
         ybar = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
         xbar = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
-        tree.configure(yscrollcommand=ybar.set, xscrollcommand=xbar.set)
+        # v2.7 A: show/hide callbacks instead of plain set — a
+        # complete view hides the bar instead of drawing a dead
+        # grey track under every table.
+        tree.configure(
+            yscrollcommand=lambda f, l: _autohide_scrollbar(ybar, f, l),
+            xscrollcommand=lambda f, l: _autohide_scrollbar(xbar, f, l))
         tree.grid(row=0, column=0, sticky="nsew")
         ybar.grid(row=0, column=1, sticky="ns")
         xbar.grid(row=1, column=0, sticky="ew")
+        # Invoke once after first layout so the initial state is
+        # right (an empty tree is a complete view: both bars hide).
+        def _initial_bars():
+            if frame.winfo_exists():
+                _autohide_scrollbar(ybar, *tree.yview())
+                _autohide_scrollbar(xbar, *tree.xview())
+        frame.after_idle(_initial_bars)
         frame.rowconfigure(0, weight=1)
         frame.columnconfigure(0, weight=1)
         self._trees = [t for t in getattr(self, "_trees", [])
@@ -5619,11 +5644,19 @@ class App(tk.Tk if tk is not None else object):
                              command=self.black_text.yview)
         xbar = ttk.Scrollbar(frame, orient="horizontal",
                              command=self.black_text.xview)
-        self.black_text.configure(yscrollcommand=ybar.set,
-                                  xscrollcommand=xbar.set)
+        self.black_text.configure(
+            yscrollcommand=lambda f, l: _autohide_scrollbar(ybar, f, l),
+            xscrollcommand=lambda f, l: _autohide_scrollbar(xbar, f, l))
         self.black_text.grid(row=0, column=0, sticky="nsew")
         ybar.grid(row=0, column=1, sticky="ns")
         xbar.grid(row=1, column=0, sticky="ew")
+        # v2.7 A: same auto-hide as _make_tree — invoke once after
+        # first layout so the bars start hidden on a complete view.
+        def _initial_black_bars():
+            if frame.winfo_exists():
+                _autohide_scrollbar(ybar, *self.black_text.yview())
+                _autohide_scrollbar(xbar, *self.black_text.xview())
+        frame.after_idle(_initial_black_bars)
         frame.rowconfigure(0, weight=1)
         frame.columnconfigure(0, weight=1)
         self._register_text(self.black_text)
