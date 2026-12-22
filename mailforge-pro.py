@@ -839,6 +839,19 @@ def _autohide_scrollbar(bar, first, last):
         bar.grid_remove()
 
 
+def _autohide_scrollbar_pack(bar, first, last):
+    """v2.8 A: pack variant of _autohide_scrollbar, for the
+    _scrollable canvas bar, which is packed (not gridded) —
+    pack_forget() hides it, pack() with the same options
+    restores it. The bar stays wired while hidden, so it
+    re-appears the moment the view becomes incomplete."""
+    bar.set(first, last)
+    if float(first) > 0 or float(last) < 1:
+        bar.pack(side="right", fill="y")
+    else:
+        bar.pack_forget()
+
+
 class Store:
     def __init__(self):
         self.data = empty_data()
@@ -4003,15 +4016,33 @@ class App(tk.Tk if tk is not None else object):
         self._canvases.append(canvas)
         ybar = ttk.Scrollbar(parent, orient="vertical",
                              command=canvas.yview)
-        canvas.configure(yscrollcommand=ybar.set)
+        # v2.8 A: pack variant of the v2.7 auto-hide — a complete
+        # view hides the bar instead of drawing a dead track down
+        # the tab's right edge.
+        canvas.configure(
+            yscrollcommand=lambda f, l: _autohide_scrollbar_pack(
+                ybar, f, l))
         canvas.pack(side="left", fill="both", expand=True)
         ybar.pack(side="right", fill="y")
         inner = ttk.Frame(canvas)
         win = canvas.create_window((0, 0), window=inner, anchor="nw")
         inner.bind("<Configure>", lambda e: canvas.configure(
             scrollregion=canvas.bbox("all")))
-        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(
-            win, width=e.width))
+        def _on_canvas_configure(event):
+            canvas.itemconfigure(win, width=event.width)
+            # v2.8 A: re-evaluate the bar on resize — the view
+            # fraction changes with the canvas height, and the
+            # scrollcommand alone is not guaranteed to fire.
+            # Idempotent: hiding an already-hidden bar changes
+            # nothing, so this settles instead of looping.
+            _autohide_scrollbar_pack(ybar, *canvas.yview())
+        canvas.bind("<Configure>", _on_canvas_configure)
+        # v2.8 A: invoke once after first layout so the bar starts
+        # hidden on a complete view.
+        def _initial_canvas_bar():
+            if canvas.winfo_exists():
+                _autohide_scrollbar_pack(ybar, *canvas.yview())
+        canvas.after_idle(_initial_canvas_bar)
         def _wheel(event):
             # Linux Button-4/5 carry no delta; Windows/macOS do.
             if getattr(event, "num", None) == 4:
@@ -5478,9 +5509,16 @@ class App(tk.Tk if tk is not None else object):
         body = tk.Text(body_frame, width=72, height=16, wrap="word")
         ybar = ttk.Scrollbar(body_frame, orient="vertical",
                              command=body.yview)
-        body.configure(yscrollcommand=ybar.set)
+        # v2.8 A: same auto-hide as _make_tree — a short template
+        # preview showed a dead track down the body's right edge.
+        body.configure(
+            yscrollcommand=lambda f, l: _autohide_scrollbar(ybar, f, l))
         body.grid(row=0, column=0, sticky="nsew")
         ybar.grid(row=0, column=1, sticky="ns")
+        def _initial_preview_bar():
+            if body_frame.winfo_exists():
+                _autohide_scrollbar(ybar, *body.yview())
+        body_frame.after_idle(_initial_preview_bar)
         body_frame.rowconfigure(0, weight=1)
         body_frame.columnconfigure(0, weight=1)
         self._register_text(body)
@@ -5891,9 +5929,17 @@ class App(tk.Tk if tk is not None else object):
         self.send_log = tk.Text(log_frame, height=10, wrap="word")
         ybar = ttk.Scrollbar(log_frame, orient="vertical",
                              command=self.send_log.yview)
-        self.send_log.configure(yscrollcommand=ybar.set)
+        # v2.8 A: same auto-hide as _make_tree — the log starts
+        # with a single line, so the dead track was the normal
+        # state of this tab, not an edge case.
+        self.send_log.configure(
+            yscrollcommand=lambda f, l: _autohide_scrollbar(ybar, f, l))
         self.send_log.grid(row=0, column=0, sticky="nsew")
         ybar.grid(row=0, column=1, sticky="ns")
+        def _initial_sendlog_bar():
+            if log_frame.winfo_exists():
+                _autohide_scrollbar(ybar, *self.send_log.yview())
+        log_frame.after_idle(_initial_sendlog_bar)
         log_frame.rowconfigure(0, weight=1)
         log_frame.columnconfigure(0, weight=1)
         self._register_text(self.send_log)
@@ -8141,9 +8187,17 @@ class TemplateDialog(tk.Toplevel if tk is not None else object):
         self.body = tk.Text(body_frame, width=72, height=16, wrap="word")
         ybar = ttk.Scrollbar(body_frame, orient="vertical",
                              command=self.body.yview)
-        self.body.configure(yscrollcommand=ybar.set)
+        # v2.8 A: same auto-hide as _make_tree — the default body
+        # is five lines in a 16-line Text, so the dead track was
+        # the normal state of the editor too.
+        self.body.configure(
+            yscrollcommand=lambda f, l: _autohide_scrollbar(ybar, f, l))
         self.body.grid(row=0, column=0, sticky="nsew")
         ybar.grid(row=0, column=1, sticky="ns")
+        def _initial_editor_bar():
+            if body_frame.winfo_exists():
+                _autohide_scrollbar(ybar, *self.body.yview())
+        body_frame.after_idle(_initial_editor_bar)
         body_frame.rowconfigure(0, weight=1)
         body_frame.columnconfigure(0, weight=1)
         if parent is not None and hasattr(parent, "_register_text"):

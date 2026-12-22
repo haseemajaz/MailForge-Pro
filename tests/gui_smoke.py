@@ -403,6 +403,157 @@ assert suffix.winfo_rootx() + suffix.winfo_width() <= \
     app.winfo_rootx() + app.winfo_width(), \
     "Send window suffix clipped past the window's right edge"
 
+# v2.8 A: scrollbar auto-hide completion — the four sites v2.7
+# missed (canvas bar, preview body, send-log, editor body).
+# The _scrollable canvas bar is packed, not gridded, so it gets
+# the pack variant of the helper.
+def _canvas_bar(canvas):
+    bars = [w for w in canvas.master.winfo_children()
+            if w.winfo_class() == "TScrollbar"]
+    assert len(bars) == 1, f"expected 1 canvas bar, got {len(bars)}"
+    return bars[0]
+# At 900x600 all three scrollable tabs genuinely overflow, so
+# their bars must be shown — the autohide must not break
+# scrolling where it is needed.
+for _canvas in app._canvases:
+    app.nb.select(_canvas.master); app.update()
+    assert _canvas_bar(_canvas).winfo_ismapped(), \
+        "canvas bar hidden on a genuinely overflowing tab"
+# At 1080x720 the Dashboard content fits, so its bar must hide;
+# Campaign and Settings still overflow, so theirs stay shown.
+app.geometry("1080x720"); app.update_idletasks(); app.update()
+dash_canvas = next(c for c in app._canvases
+                   if c.master is app.tab_dash)
+app.nb.select(app.tab_dash); app.update()
+assert not _canvas_bar(dash_canvas).winfo_ismapped(), \
+    "Dashboard canvas bar drawn with a complete view at 1080x720"
+for _canvas in app._canvases:
+    if _canvas is dash_canvas:
+        continue
+    app.nb.select(_canvas.master); app.update()
+    assert _canvas_bar(_canvas).winfo_ismapped(), \
+        "canvas bar hidden on a genuinely overflowing tab at 1080x720"
+# Back to 900x600 the Dashboard bar must come back — the bar
+# stays wired while hidden.
+app.geometry("900x600"); app.update_idletasks(); app.update()
+app.nb.select(app.tab_dash); app.update()
+assert _canvas_bar(dash_canvas).winfo_ismapped(), \
+    "Dashboard canvas bar did not reappear after shrinking back"
+
+# v2.8 A: the Campaign send-log starts with a single line, so
+# its dead track was the normal state of the tab. Reset it to
+# that state first: the manual dry-run earlier in this file
+# wrote its multi-line summary here with _say(), so the log
+# genuinely overflows by the time this block runs.
+app.nb.select(app.tab_send); app.update()
+sbars = [w for w in app.send_log.master.winfo_children()
+         if w.winfo_class() == "TScrollbar"]
+assert len(sbars) == 1, f"expected 1 send-log bar, got {len(sbars)}"
+app.send_log.delete("1.0", "end")
+app.send_log.insert(
+    "end", "Campaign log will appear here when you start sending.\n")
+app.update()
+assert not sbars[0].winfo_ismapped(), \
+    "send-log scrollbar track drawn with a single-line log"
+app.send_log.insert("end", "".join(f"log line {i}\n"
+                                   for i in range(100)))
+for _ in range(40):
+    if sbars[0].winfo_ismapped():
+        break
+    app.update()
+    time.sleep(0.05)
+assert sbars[0].winfo_ismapped(), \
+    "send-log bar did not appear on genuine overflow"
+app.send_log.delete("1.0", "end")
+app.send_log.insert(
+    "end", "Campaign log will appear here when you start sending.\n")
+app.update()
+assert not sbars[0].winfo_ismapped(), \
+    "send-log bar stayed visible after the log shrank back"
+
+# v2.8 A: the template-preview dialog body is short for the
+# seeded template, so its bar must hide; a long body must show it.
+def _find_text(root):
+    if root.winfo_class() == "Text":
+        return root
+    for _c in root.winfo_children():
+        found = _find_text(_c)
+        if found is not None:
+            return found
+    return None
+def _text_bar(text_widget):
+    bars = [w for w in text_widget.master.winfo_children()
+            if w.winfo_class() == "TScrollbar"]
+    assert len(bars) == 1, f"expected 1 text bar, got {len(bars)}"
+    return bars[0]
+app.tpl_tree.selection_set(app.tpl_tree.get_children("")[0])
+app._preview_template(); app.update()
+pdlg = [w for w in app.winfo_children()
+        if w.winfo_class() == "Toplevel" and "Preview" in w.title()]
+assert pdlg, "preview dialog did not open"
+pbody = _find_text(pdlg[0])
+assert pbody is not None, "no body Text in preview dialog"
+assert not _text_bar(pbody).winfo_ismapped(), \
+    "preview body bar drawn with a short template body"
+pdlg[0].destroy(); app.update()
+app.store.data["templates"][0]["body"] = "\n".join(
+    f"Preview line {i} of a long template body" for i in range(60))
+app._preview_template(); app.update()
+pdlg = [w for w in app.winfo_children()
+        if w.winfo_class() == "Toplevel" and "Preview" in w.title()]
+assert pdlg, "preview dialog did not open for the long body"
+pbody = _find_text(pdlg[0])
+pbar = _text_bar(pbody)
+for _ in range(40):
+    if pbar.winfo_ismapped():
+        break
+    app.update()
+    time.sleep(0.05)
+assert pbar.winfo_ismapped(), \
+    "preview body bar did not appear on a long template body"
+pdlg[0].destroy(); app.update()
+
+# v2.8 A: the template-editor body Text lives in a modal dialog
+# (grab_set + wait_window), so the check runs from a scheduled
+# callback inside the dialog's own event loop, and always
+# destroys the dialog again — a failing check must not strand
+# it open.
+editor_check = {}
+def _check_editor():
+    try:
+        edlg = [w for w in app.winfo_children()
+                if w.winfo_class() == "Toplevel"
+                and w.title() == "Template"]
+        assert edlg, "template editor dialog did not open"
+        ebody = _find_text(edlg[0])
+        assert ebody is not None, "no body Text in editor dialog"
+        ebar = _text_bar(ebody)
+        assert not ebar.winfo_ismapped(), \
+            "editor body bar drawn with the short default body"
+        ebody.insert("end", "".join(
+            f"\nEditor line {i}" for i in range(60)))
+        app.update()
+        for _ in range(40):
+            if ebar.winfo_ismapped():
+                break
+            app.update()
+            time.sleep(0.05)
+        assert ebar.winfo_ismapped(), \
+            "editor body bar did not appear on a long body"
+        editor_check["ok"] = True
+    except Exception as exc:  # must not strand the modal dialog
+        editor_check["error"] = exc
+    finally:
+        for w in [w for w in app.winfo_children()
+                  if w.winfo_class() == "Toplevel"
+                  and w.title() == "Template"]:
+            w.destroy()
+app.after(500, _check_editor)
+app._add_template()
+app.update()
+assert editor_check.get("ok"), \
+    f"editor auto-hide check failed: {editor_check.get('error')}"
+
 app.destroy()
 print("GUI smoke OK: 9 tabs cycled, theme toggled, dialogs opened, "
       "sort stable, trees populated, store swap clears progress cache")
