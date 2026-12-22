@@ -3968,12 +3968,15 @@ class App(tk.Tk if tk is not None else object):
         self._apply_theme_to_text(widget)
         return widget
 
-    def _make_tree(self, parent, columns):
+    def _make_tree(self, parent, columns, height=12):
         """Treeview with scrollbars, stretch columns, zebra (V4/V5).
-        columns: list of (key, title, width, anchor, stretch)."""
+        columns: list of (key, title, width, anchor, stretch).
+        height: visible rows; 12 everywhere except Contacts (10 —
+        v2.8 L2, the tab overran 900x600 and clipped its count
+        label at the bottom edge)."""
         frame = ttk.Frame(parent)
         tree = ttk.Treeview(frame, columns=[c[0] for c in columns],
-                            show="headings", height=12)
+                            show="headings", height=height)
         tree._sort_titles = {c[0]: c[1] for c in columns}
         for key, title, width, anchor, stretch in columns:
             tree.heading(key, text=title,
@@ -4979,12 +4982,16 @@ class App(tk.Tk if tk is not None else object):
         self.contact_search.bind(
             "<KeyRelease>", lambda e: self._debounce(
                 "_contact_search_job", self._show_contacts))
+        # v2.8 L2: height 10 (was 12) — the tab's content overran
+        # 900x600 and the count label below was half-clipped at
+        # the bottom edge; two fewer rows plus the trimmed
+        # padding below free ~60 px. No other tab's tree changes.
         frame, self.contact_tree = self._make_tree(self.tab_contacts, [
             ("email", "Email", 260, "w", True), ("name", "Name", 160, "w", True),
             ("company", "Company", 150, "w", True),
             ("country", "Country", 100, "w", True),
-            ("tags", "Tags", 140, "w", True)])
-        frame.pack(fill="both", expand=True, pady=8)
+            ("tags", "Tags", 140, "w", True)], height=10)
+        frame.pack(fill="both", expand=True, pady=4)
         # v2.5 L2: Tags (150 px) clips at ~21 chars — a contact
         # with several tags needs the hover/selection tooltip.
         # v2.6 L1: column->key map, one shared tip per tree.
@@ -5014,7 +5021,7 @@ class App(tk.Tk if tk is not None else object):
                            ("Export list CSV…", self._export_list)]:
             ttk.Button(bar2, text=label, command=cmd).pack(side="left", padx=(0, 6))
         self.contact_info = ttk.Label(self.tab_contacts, text="")
-        self.contact_info.pack(anchor="w", pady=4)
+        self.contact_info.pack(anchor="w", pady=2)
 
     def _current_list(self):
         name = self.list_var.get()

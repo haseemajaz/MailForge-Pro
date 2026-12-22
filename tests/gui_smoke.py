@@ -554,6 +554,39 @@ app.update()
 assert editor_check.get("ok"), \
     f"editor auto-hide check failed: {editor_check.get('error')}"
 
+# v2.8 C: the Contacts "2 contacts" count label was
+# half-clipped at the bottom edge at 900x600 — its bottom edge
+# must sit inside the window, mirroring the Fallbacks
+# right-edge assertion. (Under xvfb it already fitted with
+# ~26 px to spare; the fix is driven by the Windows screenshot
+# evidence, where the rows run taller — the tree went 12 -> 10
+# rows and the tab padding was trimmed, freeing ~60 px.)
+def _bottom(widget):
+    return widget.winfo_rooty() + widget.winfo_height()
+def _win_bottom():
+    return app.winfo_rooty() + app.winfo_height()
+app.nb.select(app.tab_contacts); app.update()
+assert _bottom(app.contact_info) <= _win_bottom(), \
+    "Contacts count label clipped past the window's bottom edge"
+
+# v2.8 L3 probe: Templates, SMTP and Reports share the same
+# trailing-row pattern — their last rows must also sit inside
+# the window at 900x600. If any of these fails on Windows, the
+# fix is the same treatment as L2.
+app.nb.select(app.tab_templates); app.update()
+_ph = _find_label(app.tab_templates, "Placeholders:")
+assert _ph is not None, "Placeholders hint not found"
+assert _bottom(_ph) <= _win_bottom(), \
+    "Templates Placeholders hint clipped past the bottom edge"
+app.nb.select(app.tab_smtp); app.update()
+_sec = _find_label(app.tab_smtp, "Security:")
+assert _sec is not None, "Security hint not found"
+assert _bottom(_sec) <= _win_bottom(), \
+    "SMTP Security hint clipped past the bottom edge"
+app.nb.select(app.tab_reports); app.update()
+assert _bottom(app.log_info) <= _win_bottom(), \
+    "Reports log info clipped past the window's bottom edge"
+
 app.destroy()
 print("GUI smoke OK: 9 tabs cycled, theme toggled, dialogs opened, "
       "sort stable, trees populated, store swap clears progress cache")
