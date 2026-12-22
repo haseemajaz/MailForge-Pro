@@ -1,0 +1,123 @@
+MailForge Pro - Changelog
+Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
+==========================================================
+
+v2.8.0 (2026-12-23) - Scrollbar auto-hide completion, Contacts
+count label fits
+----------------------------------------------------------------
+Implemented from the v2.8 improvement audit (A -> B -> C -> D).
+155 unit tests + ruff (bug-catching subsets) + GUI smoke with
+tab/dialog assertions (Ubuntu xvfb and Windows) in CI on
+Ubuntu/Windows/macOS x Python 3.9/3.12/3.13/3.14, now also on
+tag pushes. Data schema stays v3; v2.7 data loads unchanged.
+The feature surface is CONVERGED again after v2.8 (twelfth
+confirmation): future cycles only on user demand,
+provider-limit changes, or Windows-acceptance findings. This
+is a small patch (smaller than v2.7), not a feature cycle. No
+High and no Medium was found in the v2.8 audit. Both
+headliners are sequels to v2.7 itself.
+
+A. CORRECTNESS - SCROLLBAR AUTO-HIDE COMPLETION
+- L1: v2.7 replaced the plain set scroll callbacks with
+  _autohide_scrollbar in _make_tree and the suppression-centre
+  Text — but four other scrollbars still used the old pattern,
+  so they still drew a dead grey track when their view was
+  complete: the _scrollable canvas bar serving Dashboard,
+  Campaign and Settings, the template-preview dialog body,
+  the Campaign send-log (whose log starts with a single line,
+  so the dead track was the normal state of that tab), and
+  the template-editor body. A new pack-variant helper
+  _autohide_scrollbar_pack() covers the canvas bar (packed,
+  not gridded; re-evaluated on resize via a Configure hook
+  plus after_idle, both idempotent so they settle instead of
+  looping), and the grid variant now wires the three Text
+  widgets, each invoked once after first layout. The bar
+  stays wired while hidden, so it re-appears the moment the
+  view becomes incomplete. Tests first: the GUI smoke test
+  asserts each bar hidden on a complete view and shown on
+  genuine overflow — the Dashboard canvas bar hides at
+  1080x720 where its content fits and reappears at 900x600,
+  the send-log / preview / editor bars hide on short content
+  and show on 60-100 lines. The defect reproduced before the
+  fix: the new assertions failed on the v2.7 tree with the
+  Dashboard canvas bar still drawn at 1080x720. Two
+  test-setup catches, fixed openly: the manual dry-run
+  earlier in the smoke file writes its multi-line summary
+  into the send-log with _say(), so the send-log check
+  resets the log to its single line first (the app behaviour
+  was correct); and the editor check runs from a scheduled
+  callback inside the modal dialog's own event loop, which
+  always destroys the dialog again, so a failing check
+  cannot strand it open. One correction to the audit's
+  premise, stated openly: the audit said the three canvas
+  tabs were "sized to fit 900x600" — measured live, all
+  three genuinely overflow at 900x600 (Dashboard content
+  564 px vs a 477 px canvas, Campaign 944 px, Settings
+  731 px), so their bars correctly stay shown there; the
+  auto-hide only bites at larger window sizes and on the
+  three Text widgets, where the dead track really was
+  drawn. The existing xview == (0.0, 1.0) assertions were
+  re-checked after the layout shift and still hold.
+
+B. HONESTY - VERIFICATION PASS FOR A
+- The v2.2-v2.7 analytics/tooltip/scrollbar unit tests and
+  the new assertions were re-run green together; the Bundle
+  A diff touches no log_analytics, _mark_progress,
+  analytics_rate or log_row_tag line, so no stored log status
+  and no analytics history changed. The L3 probe outcome is
+  recorded here and in the implementation report: the
+  trailing rows on Templates (Placeholders hint), SMTP
+  (Security hint) and Reports (log info) all fit at 900x600
+  in both themes under xvfb (22 px or more to spare), so
+  nothing was changed there — and smoke assertions on their
+  bottom edges were added anyway, so Windows CI now guards
+  them too. No new honesty defect was found this cycle, so
+  Bundle B is a verification pass with no code diff.
+
+C. VISUAL & POLISH
+- L2: the Contacts "2 contacts" count label was half-clipped
+  at the bottom edge at 900x600 in both themes, flagged in
+  writing by the v2.7 implementation and left behind. The
+  Contacts tree went 12 -> 10 rows via a new height
+  parameter on _make_tree (no other tab's tree changes),
+  and the tab padding was trimmed (tree frame pady 8 -> 4,
+  count label pady 4 -> 2), dropping the tab's requested
+  height ~60 px. Under xvfb the expanding frame absorbs the
+  slack so the label barely moves — the fix is driven by the
+  requested-height sum, which is what overruns on Windows
+  where the rows run taller; a smoke assertion on the
+  label's bottom edge now guards it on Windows CI too.
+  (Measured: with the 12-row tree the tab's requested
+  heights sum to ~458 px against a 497 px tab; with 10
+  rows, ~408 px.)
+- screenshot.png refreshed (Dashboard, 1024x768, light
+  theme) and all 9 tabs re-captured at 900x600 in light and
+  dark and read: no visual drift since v2.7. Bars show only
+  on genuine overflow (Dashboard / Campaign / Settings
+  canvases, Limits 15 rows) and hide everywhere else, and
+  the Reports log keeps its amber uncertain row. (The black
+  X marks in the captures are the X11 mouse cursor, not UI
+  defects.)
+
+D. 2.8.0 CUT
+- Version 2.8.0 everywhere, deterministic zip from the single
+  packaging script (tools/package_release.py), tag-triggered CI
+  + draft release workflow unchanged.
+
+Deliberately NOT built (see the v2.8 audit for the reasons):
+IMAP bounce/unsubscribe processing, multi-language UI, DNS
+auto-verification, open/click tracking (never), multi-campaign
+queue, HTML editor, update checker, CLI mode, ruff style sweep,
+changing the stored log status for uncertain or paused rows,
+adding "other" to the "Sent %" denominator, binding the
+Analytics Group, Limits Provider, log Variant, Templates
+Format or SMTP numeric columns (values are short — checked,
+no clip), measuring real font widths in cell_text_fits
+(deliberately kept approximation), a double-click log-row
+detail view, hiding the bars before first layout to remove
+the one-frame flash (cosmetic, risks the bar never
+appearing).
+
+Still unverified on a real Windows PC: live SMTP send and the
+Windows DPAPI password round-trip (WINDOWS-ACCEPTANCE.md).
+That remains the highest-value remaining item.
