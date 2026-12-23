@@ -1,0 +1,120 @@
+MailForge Pro - Changelog
+Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
+==========================================================
+
+v2.9.0 (2026-12-24) - Scrollbar affordance on the last bar-less
+widgets, orphan paths reachable
+----------------------------------------------------------------
+Implemented from the v2.9 improvement audit (A -> B -> C -> D).
+155 unit tests + ruff (bug-catching subsets) + GUI smoke with
+tab/dialog assertions (Ubuntu xvfb and Windows) in CI on
+Ubuntu/Windows/macOS x Python 3.9/3.12/3.13/3.14, now also on
+tag pushes. Data schema stays v3; v2.8 data loads unchanged.
+The feature surface is CONVERGED again after v2.9 (thirteenth
+confirmation): future cycles only on user demand,
+provider-limit changes, or Windows-acceptance findings. This
+is a small patch (smaller than v2.8), not a feature cycle. No
+High and no Medium was found in the v2.9 audit. Both
+headliners are the next layer of the same scrollbar story
+v2.7/v2.8 have been finishing: the sweep covered every widget
+that already had a bar, but one dialog's text widget had no
+bar at all and three more read-only dialogs (plus three
+listboxes) had no scroll affordance either.
+
+A. CORRECTNESS - SCROLLBARS ON THE LAST BAR-LESS WIDGETS
+- L1: the Attachment-orphans dialog body (wrap="none") had no
+  scrollbar at all, while find_orphan_attachments returns full
+  absolute paths, routinely well past the body's 78-character
+  width — and the dialog asks the user to confirm deleting
+  those files, so a clipped path with no scroll path was the
+  one place in the app where content was genuinely
+  unreachable (two orphans can share a filename in different
+  subfolders). The body now gets the blacklist treatment:
+  autohide horizontal + vertical bars via the existing
+  _autohide_scrollbar helper, invoked once after first
+  layout. Tests first: the GUI smoke test seeds 21 real
+  orphan files (one with a 100+ character path) under a temp
+  BASE_DIR and asserts both bars appear and the horizontal
+  view actually moves far enough to reach the path's tail,
+  then clears the orphans and asserts both bars hide again.
+  The defect reproduced before the fix: the new assertions
+  failed on the v2.8 tree with no bars in the dialog at all.
+  No data loss was ever at stake — delete works off the full
+  list regardless — but the user is no longer asked to
+  confirm a deletion of files they cannot fully read.
+- L2: the three info-dialog bodies (server health, 16 rows;
+  preflight checklist, 16 rows; DNS checklist, 24 rows, and
+  the checklist repeats per server) and three listboxes
+  (global search and preview-for-contact, height 14; backup
+  restore points, height 5 with rotate_backups keeping 7, so
+  two entries sat below the fold by default) all get the
+  same autohide vertical bar. Nothing clipped there — the
+  content was wheel-reachable — so this is an affordance gap
+  closing, not a reachability fix: there is now a bar that
+  tells the user more content exists below the fold. Tests
+  first: each bar hidden on short content, shown on long
+  content. Three test-setup catches, fixed openly: the
+  server-health check selects the server after refresh_all()
+  (rebuilding the tree wipes selection); the preview dialog
+  needs a selected template first, and its list is captured
+  when the dialog opens, so the long-list check reopens a
+  fresh dialog after seeding; the backup listbox lives on
+  the Settings tab, which must be selected before its bar
+  can be mapped at all.
+
+B. HONESTY - VERIFICATION PASS FOR A
+- The v2.2-v2.8 analytics/tooltip/scrollbar unit tests and
+  the new assertions were re-run green together; the Bundle
+  A diff touches no log_analytics, _mark_progress,
+  analytics_rate or log_row_tag line, so no stored log status
+  and no analytics history changed. The L3 probe outcome is
+  recorded here and in the implementation report: the
+  Contacts "2 contacts" label and the v2.8 L3 trailing rows
+  (Templates Placeholders hint, SMTP Security hint, Reports
+  log info) all sit clear with margin at 900x600 in both
+  themes on the re-read captures, so nothing was changed
+  there. No new honesty defect was found this cycle, so
+  Bundle B is a verification pass with no code diff.
+
+C. VISUAL & POLISH
+- L3: all 9 tabs re-captured at 900x600 in light and dark
+  and read: no visual drift since v2.8. Bars show only on
+  genuine overflow (Dashboard / Campaign / Settings
+  canvases, Limits 15 rows) and hide everywhere else, and
+  the Reports log keeps its amber uncertain row. One
+  non-defect confirmed by probe while reading the captures:
+  the Settings capture shows the backup listbox as a thin
+  strip at the window's bottom edge — that is the listbox
+  itself clipped by the window (it sits at the end of the
+  731 px Settings content inside the scrollable canvas),
+  and its bar is confirmed not mapped when the list is
+  empty, so there is no stray track there. (The black X
+  marks in the captures are the X11 mouse cursor, not UI
+  defects.) screenshot.png refreshed (Dashboard, 1024x768,
+  light theme). A new tools/capture_screenshots.py makes
+  the capture repeatable for future cycles (PIL ImageGrab
+  under xvfb; tools/ is not shipped in the release zip).
+
+D. 2.9.0 CUT
+- Version 2.9.0 everywhere, deterministic zip from the single
+  packaging script (tools/package_release.py), tag-triggered CI
+  + draft release workflow unchanged.
+
+Deliberately NOT built (see the v2.9 audit for the reasons):
+IMAP bounce/unsubscribe processing, multi-language UI, DNS
+auto-verification, open/click tracking (never), multi-campaign
+queue, HTML editor, update checker, CLI mode, file sizes in
+the orphan dialog (the delete-or-keep decision needs the
+path, not the size), ruff style sweep, changing the stored
+log status for uncertain or paused rows, adding "other" to
+the "Sent %" denominator, binding the Analytics Group,
+Limits Provider, log Variant, Templates Format or SMTP
+numeric columns (values are short — checked, no clip),
+measuring real font widths in cell_text_fits (deliberately
+kept approximation), a double-click log-row detail view,
+hiding the bars before first layout to remove the one-frame
+flash (cosmetic, risks the bar never appearing).
+
+Still unverified on a real Windows PC: live SMTP send and the
+Windows DPAPI password round-trip (WINDOWS-ACCEPTANCE.md).
+That remains the highest-value remaining item.
