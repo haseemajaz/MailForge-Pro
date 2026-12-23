@@ -52,7 +52,6 @@ def grab(name, theme):
 def capture_all(theme):
     for i, tab in enumerate(app.nb.tabs()):
         app.nb.select(tab); app.update()
-        frame = app.nametowidget(tab)
         label = app.nb.tab(tab, "text").lower().replace(" ", "-")
         grab(f"{i + 1:02d}-{label}.png", theme)
 
