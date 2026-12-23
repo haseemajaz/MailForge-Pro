@@ -4672,8 +4672,23 @@ class App(tk.Tk if tk is not None else object):
         search_var = tk.StringVar()
         ttk.Entry(dlg, textvariable=search_var, width=50).pack(
             fill="x", padx=8)
-        listbox = tk.Listbox(dlg, width=64, height=14)
-        listbox.pack(fill="both", expand=True, padx=8, pady=8)
+        lb_frame = ttk.Frame(dlg)
+        lb_frame.pack(fill="both", expand=True, padx=8, pady=8)
+        listbox = tk.Listbox(lb_frame, width=64, height=14)
+        lb_ybar = ttk.Scrollbar(lb_frame, orient="vertical",
+                                command=listbox.yview)
+        # v2.9 A: same auto-hide as the dialog bodies — past 14
+        # items the list had no scroll affordance at all.
+        listbox.configure(
+            yscrollcommand=lambda f, l: _autohide_scrollbar(lb_ybar, f, l))
+        listbox.grid(row=0, column=0, sticky="nsew")
+        lb_ybar.grid(row=0, column=1, sticky="ns")
+        def _initial_search_bar():
+            if lb_frame.winfo_exists():
+                _autohide_scrollbar(lb_ybar, *listbox.yview())
+        lb_frame.after_idle(_initial_search_bar)
+        lb_frame.rowconfigure(0, weight=1)
+        lb_frame.columnconfigure(0, weight=1)
         shown = []
         def refill(*_args):
             q = search_var.get().strip().lower()
@@ -4876,8 +4891,24 @@ class App(tk.Tk if tk is not None else object):
             "No health history yet — test the connection or send."
         dlg = tk.Toplevel(self); dlg.title(f"Health — {s.get('name','')}")
         dlg.configure(background=self._palette["bg"])
-        body = tk.Text(dlg, width=76, height=16, wrap="word")
-        body.pack(fill="both", expand=True, padx=8, pady=8)
+        body_frame = ttk.Frame(dlg)
+        body_frame.pack(fill="both", expand=True, padx=8, pady=8)
+        body = tk.Text(body_frame, width=76, height=16, wrap="word")
+        ybar = ttk.Scrollbar(body_frame, orient="vertical",
+                             command=body.yview)
+        # v2.9 A: same auto-hide as the preview/editor bodies — a
+        # server with a long health history exceeds 16 lines, and
+        # the bar is the only affordance that more content exists.
+        body.configure(
+            yscrollcommand=lambda f, l: _autohide_scrollbar(ybar, f, l))
+        body.grid(row=0, column=0, sticky="nsew")
+        ybar.grid(row=0, column=1, sticky="ns")
+        def _initial_health_bar():
+            if body_frame.winfo_exists():
+                _autohide_scrollbar(ybar, *body.yview())
+        body_frame.after_idle(_initial_health_bar)
+        body_frame.rowconfigure(0, weight=1)
+        body_frame.columnconfigure(0, weight=1)
         self._register_text(body)
         body.insert("1.0", text); body.config(state="disabled")
         ttk.Button(dlg, text="Close", command=dlg.destroy).pack(pady=6)
@@ -5440,8 +5471,23 @@ class App(tk.Tk if tk is not None else object):
         search_var = tk.StringVar()
         ttk.Entry(dlg, textvariable=search_var, width=50).pack(
             fill="x", padx=8)
-        listbox = tk.Listbox(dlg, width=64, height=14)
-        listbox.pack(fill="both", expand=True, padx=8, pady=8)
+        lb_frame = ttk.Frame(dlg)
+        lb_frame.pack(fill="both", expand=True, padx=8, pady=8)
+        listbox = tk.Listbox(lb_frame, width=64, height=14)
+        lb_ybar = ttk.Scrollbar(lb_frame, orient="vertical",
+                                command=listbox.yview)
+        # v2.9 A: same auto-hide as the search dialog — past 14
+        # contacts the list had no scroll affordance at all.
+        listbox.configure(
+            yscrollcommand=lambda f, l: _autohide_scrollbar(lb_ybar, f, l))
+        listbox.grid(row=0, column=0, sticky="nsew")
+        lb_ybar.grid(row=0, column=1, sticky="ns")
+        def _initial_preview_lb_bar():
+            if lb_frame.winfo_exists():
+                _autohide_scrollbar(lb_ybar, *listbox.yview())
+        lb_frame.after_idle(_initial_preview_lb_bar)
+        lb_frame.rowconfigure(0, weight=1)
+        lb_frame.columnconfigure(0, weight=1)
         shown = []
         def refill(*_args):
             q = search_var.get().strip().lower()
@@ -6200,8 +6246,23 @@ class App(tk.Tk if tk is not None else object):
             "Advisory checks only — no spam score is calculated, "
             "because no local heuristic can honestly predict "
             "inbox placement.")).pack(anchor="w")
-        body = tk.Text(dlg, width=78, height=16, wrap="word")
-        body.pack(fill="both", expand=True, padx=8, pady=8)
+        body_frame = ttk.Frame(dlg)
+        body_frame.pack(fill="both", expand=True, padx=8, pady=8)
+        body = tk.Text(body_frame, width=78, height=16, wrap="word")
+        ybar = ttk.Scrollbar(body_frame, orient="vertical",
+                             command=body.yview)
+        # v2.9 A: same auto-hide as the preview/editor bodies — a
+        # campaign failing many checks exceeds 16 lines.
+        body.configure(
+            yscrollcommand=lambda f, l: _autohide_scrollbar(ybar, f, l))
+        body.grid(row=0, column=0, sticky="nsew")
+        ybar.grid(row=0, column=1, sticky="ns")
+        def _initial_preflight_bar():
+            if body_frame.winfo_exists():
+                _autohide_scrollbar(ybar, *body.yview())
+        body_frame.after_idle(_initial_preflight_bar)
+        body_frame.rowconfigure(0, weight=1)
+        body_frame.columnconfigure(0, weight=1)
         self._register_text(body)
         icons = {"error": "✗ BLOCKS:", "warn": "⚠", "ok": "✓"}
         body.insert("1.0", "\n".join(
@@ -6218,8 +6279,24 @@ class App(tk.Tk if tk is not None else object):
         text = dns_checklist_for_servers(self.store.data["servers"])
         dlg = tk.Toplevel(self); dlg.title("DNS checklist")
         dlg.configure(background=self._palette["bg"])
-        body = tk.Text(dlg, width=78, height=24, wrap="word")
-        body.pack(fill="both", expand=True, padx=8, pady=8)
+        body_frame = ttk.Frame(dlg)
+        body_frame.pack(fill="both", expand=True, padx=8, pady=8)
+        body = tk.Text(body_frame, width=78, height=24, wrap="word")
+        ybar = ttk.Scrollbar(body_frame, orient="vertical",
+                             command=body.yview)
+        # v2.9 A: same auto-hide as the preview/editor bodies —
+        # the checklist repeats per server, so two or three
+        # servers exceed 24 lines.
+        body.configure(
+            yscrollcommand=lambda f, l: _autohide_scrollbar(ybar, f, l))
+        body.grid(row=0, column=0, sticky="nsew")
+        ybar.grid(row=0, column=1, sticky="ns")
+        def _initial_dns_bar():
+            if body_frame.winfo_exists():
+                _autohide_scrollbar(ybar, *body.yview())
+        body_frame.after_idle(_initial_dns_bar)
+        body_frame.rowconfigure(0, weight=1)
+        body_frame.columnconfigure(0, weight=1)
         self._register_text(body)
         body.insert("1.0", text)
         ttk.Button(dlg, text="Close", style="Primary.TButton",
@@ -7515,8 +7592,24 @@ class App(tk.Tk if tk is not None else object):
         # without hunting in the folder.
         ttk.Label(parent, text="Backup restore points",
                   style="Heading.TLabel").pack(anchor="w", pady=(8, 2))
-        self._backup_listbox = tk.Listbox(parent, height=5)
-        self._backup_listbox.pack(fill="x")
+        _bk_frame = ttk.Frame(parent); _bk_frame.pack(fill="x")
+        self._backup_listbox = tk.Listbox(_bk_frame, height=5)
+        _bk_ybar = ttk.Scrollbar(_bk_frame, orient="vertical",
+                                 command=self._backup_listbox.yview)
+        # v2.9 A: same auto-hide as the dialog listboxes —
+        # rotate_backups keeps 7 restore points, so two entries
+        # sat below the fold of this 5-row listbox by default.
+        self._backup_listbox.configure(
+            yscrollcommand=lambda f, l: _autohide_scrollbar(_bk_ybar, f, l))
+        self._backup_listbox.grid(row=0, column=0, sticky="nsew")
+        _bk_ybar.grid(row=0, column=1, sticky="ns")
+        def _initial_bk_bar():
+            if _bk_frame.winfo_exists():
+                _autohide_scrollbar(
+                    _bk_ybar, *self._backup_listbox.yview())
+        _bk_frame.after_idle(_initial_bk_bar)
+        _bk_frame.rowconfigure(0, weight=1)
+        _bk_frame.columnconfigure(0, weight=1)
         _bbar = ttk.Frame(parent); _bbar.pack(fill="x", pady=(4, 10))
         ttk.Button(_bbar, text="Refresh list",
                    command=self._refresh_backups).pack(side="left")
@@ -7602,8 +7695,31 @@ class App(tk.Tk if tk is not None else object):
             "Files in attachments/ that no saved campaign "
             "references. Deleting them cannot break a saved "
             "campaign.")).pack(anchor="w")
-        body = tk.Text(dlg, width=78, height=14, wrap="none")
-        body.pack(fill="both", expand=True, padx=8, pady=8)
+        body_frame = ttk.Frame(dlg)
+        body_frame.pack(fill="both", expand=True, padx=8, pady=8)
+        body = tk.Text(body_frame, width=78, height=14, wrap="none")
+        ybar = ttk.Scrollbar(body_frame, orient="vertical",
+                             command=body.yview)
+        xbar = ttk.Scrollbar(body_frame, orient="horizontal",
+                             command=body.xview)
+        # v2.9 A: the blacklist treatment — this body lists full
+        # absolute paths, routinely past its 78-char width, and
+        # the dialog asks the user to confirm deleting them, so
+        # a clipped path with no scroll path was the one place
+        # in the app where content was genuinely unreachable.
+        body.configure(
+            yscrollcommand=lambda f, l: _autohide_scrollbar(ybar, f, l),
+            xscrollcommand=lambda f, l: _autohide_scrollbar(xbar, f, l))
+        body.grid(row=0, column=0, sticky="nsew")
+        ybar.grid(row=0, column=1, sticky="ns")
+        xbar.grid(row=1, column=0, sticky="ew")
+        def _initial_orphan_bars():
+            if body_frame.winfo_exists():
+                _autohide_scrollbar(ybar, *body.yview())
+                _autohide_scrollbar(xbar, *body.xview())
+        body_frame.after_idle(_initial_orphan_bars)
+        body_frame.rowconfigure(0, weight=1)
+        body_frame.columnconfigure(0, weight=1)
         self._register_text(body)
         body.insert("1.0", "\n".join(orphans)
                     or "No orphaned attachment files.")
