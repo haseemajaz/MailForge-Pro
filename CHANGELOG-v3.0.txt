@@ -1,0 +1,121 @@
+MailForge Pro - Changelog
+Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
+==========================================================
+
+v3.0.0 (2026-12-26) - Orphan delete reports partial failures;
+capture script runs anywhere
+----------------------------------------------------------------
+Implemented from the v3.0 improvement audit (A -> B -> C -> D).
+156 unit tests + ruff (bug-catching subsets) + GUI smoke with
+tab/dialog assertions (Ubuntu xvfb and Windows) in CI on
+Ubuntu/Windows/macOS x Python 3.9/3.12/3.13/3.14, now also on
+tag pushes. Data schema stays v3; v2.9 data loads unchanged.
+The feature surface is CONVERGED again after v3.0 (fourteenth
+confirmation): future cycles only on user demand,
+provider-limit changes, or Windows-acceptance findings. This
+is a small patch (smaller than v2.9), not a feature cycle. No
+High and no Medium was found in the v3.0 audit. The scrollbar
+story that ran from v2.7 through v2.9 is now complete: every
+scrollable widget in the app — all 8 Text widgets, all 3
+Listboxes, all 7 trees and the scrollable canvas — has an
+autohide bar, and no plain `set` scroll callback and no
+bar-less scrollable widget remains anywhere. The headliners
+are two Lows, and neither is a scrollbar: one is a silent
+partial failure on the orphan-delete path v2.9 just made
+readable, and one is the new capture script's own
+portability.
+
+A. CORRECTNESS - ORPHAN-DELETE FAILURE REPORTING +
+CAPTURE-SCRIPT HARDENING
+- L1: delete_orphan_attachments silently skipped paths
+  outside attachments/ (commonpath guard) and swallowed any
+  OSError on os.remove, then the dialog reported only
+  "Deleted N orphaned file(s)." — a truthful count, but with
+  no mention that len(orphans) - N files were still there.
+  The realistic trigger is Windows, where a file open in
+  another program fails os.remove, so a user who had just
+  confirmed a destructive cleanup was told it succeeded
+  while orphans remained — and the next orphan scan listed
+  them again with no explanation of why they survived.
+  Nothing was ever wrongly deleted (the guard refuses
+  anything outside attachments/, and a failed file simply
+  stays). The function now returns (deleted, failed), and
+  the dialog reports "Deleted N of M orphaned file(s); F
+  could not be deleted" when any fail, keeping the plain
+  count when none fail. Tests first: unit tests for an
+  outside-dir path (skipped, counted, nothing deleted) and
+  an undeletable file (a directory where a file is expected,
+  so os.remove raises IsADirectoryError even as root, where
+  a read-only directory would not stop a delete), plus a
+  dialog-level check in the GUI smoke test that the message
+  names the failures — and that the all-deleted path still
+  shows the plain count.
+- L2: tools/capture_screenshots.py (dev tooling, not
+  shipped) only ran on this machine: its output path was
+  hardcoded to "/home/hatch/workspace/.scratch-shots-v2.9",
+  the PIL import sat after App() was constructed so a
+  machine without PIL died after the GUI was up with
+  app.destroy() never running, and the tempfile.mkdtemp()
+  data dir was never cleaned up. The script now derives OUT
+  from the repo root (captures land in
+  <workspace>/.scratch-shots/), imports PIL at the top so a
+  missing PIL fails fast before any window exists, and
+  removes the temp data dir in a finally. One catch, fixed
+  openly: the first hardened version derived OUT as one
+  level above the repo dir, which landed the captures inside
+  the repo tree (mailforge-publish/.scratch-shots/) — the
+  path is now the workspace root, verified by a full
+  capture run that left the repo clean, and a temp-dir
+  count before/after the run confirms the cleanup works.
+
+B. HONESTY - VERIFICATION PASS FOR A
+- The v2.2-v2.9 analytics/tooltip/scrollbar unit tests and
+  the new assertions were re-run green together (156 tests);
+  the Bundle A diff touches no log_analytics,
+  _mark_progress, analytics_rate or log_row_tag line, so no
+  stored log status and no analytics history changed. The
+  L3 probe outcome is recorded here and in the
+  implementation report: the Settings backup listbox does
+  NOT reproduce as a defect — scrolled to the bottom at
+  900x600 in both themes it sits fully visible with margin
+  (bottom edge 426 of 600 px), its bar shown with 7 restore
+  points, and the Refresh/Restore buttons and footer text
+  below it — so nothing was changed there. No new honesty
+  defect was found this cycle, so Bundle B is a
+  verification pass with no code diff.
+
+C. VISUAL & POLISH
+- L3: Settings scrolled to the bottom re-captured in both
+  themes and read (see B); all 9 tabs re-captured at
+  900x600 in light and dark with the hardened capture
+  script and read: no visual drift since v2.9. The
+  Contacts "2 contacts" label still sits clear with
+  margin in both themes. screenshot.png refreshed
+  (Dashboard, 1024x768, light theme).
+
+D. 3.0.0 CUT
+- Version 3.0.0 everywhere, deterministic zip from the single
+  packaging script (tools/package_release.py), tag-triggered CI
+  + draft release workflow unchanged.
+
+Deliberately NOT built (see the v3.0 audit for the reasons):
+IMAP bounce/unsubscribe processing, multi-language UI, DNS
+auto-verification, open/click tracking (never), multi-campaign
+queue, HTML editor, update checker, CLI mode, file sizes in
+the orphan dialog (the delete-or-keep decision needs the
+path, not the size), a copy-path affordance on disabled
+dialog bodies (consistent pattern across all dialogs; needs
+a key-binding simulation), ruff style sweep, changing the
+stored log status for uncertain or paused rows, adding
+"other" to the "Sent %" denominator, binding the log Time,
+Var or Status columns or any numeric column (values are
+short — checked, no clip), measuring real font widths in
+cell_text_fits (deliberately kept approximation), a
+double-click log-row detail view, hiding the bars before
+first layout to remove the one-frame flash (cosmetic, risks
+the bar never appearing), changing the backup listbox height
+(5 of 7 by design, newest first).
+
+Still unverified on a real Windows PC: live SMTP send and the
+Windows DPAPI password round-trip (WINDOWS-ACCEPTANCE.md).
+That remains the highest-value remaining item.
