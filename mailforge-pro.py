@@ -2032,17 +2032,23 @@ def find_orphan_attachments(data, attachments_dir=None):
 
 def delete_orphan_attachments(paths, attachments_dir=None):
     """Delete orphan files, refusing anything outside
-    attachments/; prune now-empty hash folders. Returns count."""
+    attachments/; prune now-empty hash folders. Returns
+    (deleted, failed): paths skipped by the guard or refused
+    by os.remove count as failed (v3.0 L1), so a partial
+    delete is reported instead of silently short."""
     attachments_dir = os.path.abspath(attachments_dir or os.path.join(
         BASE_DIR, "attachments"))
     deleted = 0
+    failed = 0
     for path in paths or []:
         full = os.path.abspath(path)
         if os.path.commonpath([full, attachments_dir]) != attachments_dir:
+            failed += 1
             continue
         try:
             os.remove(full); deleted += 1
         except OSError:
+            failed += 1
             continue
         folder = os.path.dirname(full)
         while folder != attachments_dir:
@@ -2051,7 +2057,7 @@ def delete_orphan_attachments(paths, attachments_dir=None):
             except OSError:
                 break
             folder = os.path.dirname(folder)
-    return deleted
+    return deleted, failed
 
 def export_workspace(data, zip_path, attachments_dir=None):
     """Full-workspace export (v1.6 M9, portable v1.7 M3): data
@@ -7731,10 +7737,18 @@ class App(tk.Tk if tk is not None else object):
             if orphans and messagebox.askyesno(
                     APP_NAME, f"Delete {len(orphans)} orphaned "
                     "attachment file(s)?", parent=dlg):
-                n = delete_orphan_attachments(orphans)
+                # v3.0 L1: a partial delete says so — the old
+                # plain count hid files that stayed behind.
+                n, failed = delete_orphan_attachments(orphans)
                 dlg.destroy()
-                messagebox.showinfo(
-                    APP_NAME, f"Deleted {n} orphaned file(s).")
+                if failed:
+                    messagebox.showinfo(
+                        APP_NAME, f"Deleted {n} of {len(orphans)} "
+                        f"orphaned file(s); {failed} could not be "
+                        "deleted.")
+                else:
+                    messagebox.showinfo(
+                        APP_NAME, f"Deleted {n} orphaned file(s).")
         ttk.Button(bar, text="Delete orphans", style="Danger.TButton",
                    command=delete_orphans).pack(side="left")
         ttk.Button(bar, text="Close", style="Primary.TButton",

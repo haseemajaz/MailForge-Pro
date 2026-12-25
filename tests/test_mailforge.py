@@ -985,7 +985,7 @@ class TestBundleB(TempStoreCase):
         orphans = mf.find_orphan_attachments(data, dest_dir)
         self.assertEqual(orphans, [orphan])
         self.assertEqual(
-            mf.delete_orphan_attachments(orphans, dest_dir), 1)
+            mf.delete_orphan_attachments(orphans, dest_dir), (1, 0))
         self.assertFalse(os.path.exists(orphan))
         # Workspace zip round-trip incl. attachments.
         zip_path = os.path.join(self.tmp.name, "ws.zip")
@@ -1005,6 +1005,37 @@ class TestBundleB(TempStoreCase):
             zf.writestr("../evil.txt", "x")
         with self.assertRaises(ValueError):
             mf.import_workspace(bad, dest_base=dest_base)
+
+    def test_v3_orphan_delete_reports_failures(self):
+        # v3.0 L1: delete_orphan_attachments returns
+        # (deleted, failed); a path outside attachments/ is
+        # skipped and counted, and a file os.remove cannot
+        # delete is counted, not swallowed.
+        dest_dir = os.path.join(self.tmp.name, "attachments")
+        os.makedirs(dest_dir, exist_ok=True)
+        good = os.path.join(dest_dir, "good.txt")
+        with open(good, "w") as f:
+            f.write("good")
+        outside = os.path.join(self.tmp.name, "outside.txt")
+        with open(outside, "w") as f:
+            f.write("outside")
+        # A directory where a file is expected: os.remove
+        # raises IsADirectoryError (an OSError) even as root,
+        # where a read-only directory would not stop a delete.
+        stuck_dir = os.path.join(dest_dir, "stuck")
+        os.makedirs(stuck_dir, exist_ok=True)
+        deleted, failed = mf.delete_orphan_attachments(
+            [good, outside, stuck_dir], dest_dir)
+        self.assertEqual((deleted, failed), (1, 2))
+        self.assertFalse(os.path.exists(good))
+        self.assertTrue(os.path.exists(outside))
+        self.assertTrue(os.path.isdir(stuck_dir))
+        # All-deleted path still reports zero failures.
+        again = os.path.join(dest_dir, "again.txt")
+        with open(again, "w") as f:
+            f.write("again")
+        self.assertEqual(
+            mf.delete_orphan_attachments([again], dest_dir), (1, 0))
 
     def test_m11_template_import_caps_and_types(self):
         ok = mf.parse_template_import(json.dumps(

@@ -677,6 +677,62 @@ assert not _bar(_obars, "horizontal").winfo_ismapped(), \
     "orphan horizontal bar drawn with no orphans"
 _odlg[0].destroy(); app.update()
 
+# v3.0 L1 (dialog level): a partial delete must say so. Seed
+# two real orphans, stub the delete to report one failure,
+# and capture the message the dialog shows.
+for _i in range(2):
+    with open(os.path.join(_orphan_root, f"del-{_i}.pdf"), "w") as _f:
+        _f.write("x")
+_real_delete = mf.delete_orphan_attachments
+_real_ask = mf.messagebox.askyesno
+_real_info = mf.messagebox.showinfo
+_shown = []
+mf.messagebox.askyesno = lambda *a, **k: True
+mf.messagebox.showinfo = lambda *a, **k: _shown.append(a[1])
+try:
+    mf.delete_orphan_attachments = lambda paths, **k: (1, 1)
+    app._orphan_attachments_dialog(); app.update()
+    _odlg = [w for w in app.winfo_children()
+             if w.winfo_class() == "Toplevel"
+             and w.title() == "Attachment orphans"]
+    assert _odlg, "orphan dialog did not open for delete check"
+    _del_btn = [w for w in _odlg[0].winfo_children()
+                if w.winfo_class() == "TButton"
+                and w.cget("text") == "Delete orphans"]
+    # Buttons live in the bar frame inside the dialog.
+    if not _del_btn:
+        for _c in _odlg[0].winfo_children():
+            _del_btn += [w for w in _c.winfo_children()
+                         if w.winfo_class() == "TButton"
+                         and w.cget("text") == "Delete orphans"]
+    assert _del_btn, "Delete orphans button missing"
+    _del_btn[0].invoke(); app.update()
+    assert _shown == ["Deleted 1 of 2 orphaned file(s); "
+                      "1 could not be deleted."], \
+        f"partial orphan delete misreported: {_shown}"
+    # All-deleted path keeps the plain count.
+    _shown.clear()
+    mf.delete_orphan_attachments = lambda paths, **k: (2, 0)
+    app._orphan_attachments_dialog(); app.update()
+    _odlg = [w for w in app.winfo_children()
+             if w.winfo_class() == "Toplevel"
+             and w.title() == "Attachment orphans"]
+    _del_btn = []
+    for _c in _odlg[0].winfo_children():
+        _del_btn += [w for w in _c.winfo_children()
+                     if w.winfo_class() == "TButton"
+                     and w.cget("text") == "Delete orphans"]
+    assert _del_btn, "Delete orphans button missing (second check)"
+    _del_btn[0].invoke(); app.update()
+    assert _shown == ["Deleted 2 orphaned file(s)."], \
+        f"full orphan delete misreported: {_shown}"
+finally:
+    mf.delete_orphan_attachments = _real_delete
+    mf.messagebox.askyesno = _real_ask
+    mf.messagebox.showinfo = _real_info
+for _name in os.listdir(_orphan_root):
+    os.remove(os.path.join(_orphan_root, _name))
+
 # Info dialogs: each body gets one autohide vertical bar — hidden
 # on its short default content, shown on a long body.
 def _check_info_dialog(opener, title_substr, short_text):
