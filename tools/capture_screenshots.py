@@ -16,7 +16,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # v3.0 L2: derived from the repo root, not a hardcoded home
 # path — the old "/home/hatch/workspace/.scratch-shots-v2.9"
 # only worked on this VM and baked the version into the path.
-OUT = os.path.join(os.path.dirname(ROOT), ".scratch-shots")
+# ROOT is the repo dir; its grandparent is the workspace root.
+OUT = os.path.join(os.path.dirname(os.path.dirname(ROOT)),
+                   ".scratch-shots")
 os.makedirs(os.path.join(OUT, "light"), exist_ok=True)
 os.makedirs(os.path.join(OUT, "dark"), exist_ok=True)
 
