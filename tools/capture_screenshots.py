@@ -87,8 +87,15 @@ def main():
         print("saved dashboard-1024.png", img.size)
         print("capture done")
     finally:
+        # v3.1 L2: the destroy is guarded in its own
+        # try/except so a raising destroy() cannot skip the
+        # temp-dir cleanup below — the v3.0 finally ran
+        # destroy() first in the same block.
         if app is not None:
-            app.destroy()
+            try:
+                app.destroy()
+            except Exception:
+                pass
         shutil.rmtree(tmp, ignore_errors=True)
 
 

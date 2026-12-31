@@ -985,7 +985,7 @@ class TestBundleB(TempStoreCase):
         orphans = mf.find_orphan_attachments(data, dest_dir)
         self.assertEqual(orphans, [orphan])
         self.assertEqual(
-            mf.delete_orphan_attachments(orphans, dest_dir), (1, 0))
+            mf.delete_orphan_attachments(orphans, dest_dir), (1, 0, []))
         self.assertFalse(os.path.exists(orphan))
         # Workspace zip round-trip incl. attachments.
         zip_path = os.path.join(self.tmp.name, "ws.zip")
@@ -1024,9 +1024,10 @@ class TestBundleB(TempStoreCase):
         # where a read-only directory would not stop a delete.
         stuck_dir = os.path.join(dest_dir, "stuck")
         os.makedirs(stuck_dir, exist_ok=True)
-        deleted, failed = mf.delete_orphan_attachments(
+        deleted, failed, failed_paths = mf.delete_orphan_attachments(
             [good, outside, stuck_dir], dest_dir)
         self.assertEqual((deleted, failed), (1, 2))
+        self.assertEqual(failed_paths, [outside, stuck_dir])
         self.assertFalse(os.path.exists(good))
         self.assertTrue(os.path.exists(outside))
         self.assertTrue(os.path.isdir(stuck_dir))
@@ -1035,7 +1036,41 @@ class TestBundleB(TempStoreCase):
         with open(again, "w") as f:
             f.write("again")
         self.assertEqual(
-            mf.delete_orphan_attachments([again], dest_dir), (1, 0))
+            mf.delete_orphan_attachments([again], dest_dir), (1, 0, []))
+
+    def test_v3_1_orphan_delete_names_failed_paths(self):
+        # v3.1 L1: the failed paths are returned alongside the
+        # counts, and format_failed_orphan_names names them —
+        # basenames when unique, folder + basename when two
+        # orphans share a filename, capped with "+N more".
+        dest_dir = os.path.join(self.tmp.name, "attachments")
+        os.makedirs(dest_dir, exist_ok=True)
+        good = os.path.join(dest_dir, "good.txt")
+        with open(good, "w") as f:
+            f.write("good")
+        outside = os.path.join(self.tmp.name, "outside.txt")
+        with open(outside, "w") as f:
+            f.write("outside")
+        stuck_dir = os.path.join(dest_dir, "stuck")
+        os.makedirs(stuck_dir, exist_ok=True)
+        deleted, failed, failed_paths = mf.delete_orphan_attachments(
+            [good, outside, stuck_dir], dest_dir)
+        self.assertEqual((deleted, failed), (1, 2))
+        self.assertEqual(failed_paths, [outside, stuck_dir])
+        self.assertEqual(
+            mf.format_failed_orphan_names(failed_paths),
+            "outside.txt, stuck")
+        # Duplicate basenames are disambiguated by folder.
+        self.assertEqual(
+            mf.format_failed_orphan_names([
+                os.path.join(dest_dir, "sub1", "dup.txt"),
+                os.path.join(dest_dir, "sub2", "dup.txt")]),
+            "sub1/dup.txt, sub2/dup.txt")
+        # Long lists are capped, with the remainder counted.
+        many = [os.path.join(dest_dir, f"f{i}.txt") for i in range(7)]
+        self.assertEqual(
+            mf.format_failed_orphan_names(many),
+            "f0.txt, f1.txt, f2.txt, f3.txt, f4.txt, +2 more")
 
     def test_m11_template_import_caps_and_types(self):
         ok = mf.parse_template_import(json.dumps(

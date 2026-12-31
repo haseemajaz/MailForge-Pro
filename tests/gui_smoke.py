@@ -690,7 +690,7 @@ _shown = []
 mf.messagebox.askyesno = lambda *a, **k: True
 mf.messagebox.showinfo = lambda *a, **k: _shown.append(a[1])
 try:
-    mf.delete_orphan_attachments = lambda paths, **k: (1, 1)
+    mf.delete_orphan_attachments = lambda paths, **k: (1, 1, [paths[1]])
     app._orphan_attachments_dialog(); app.update()
     _odlg = [w for w in app.winfo_children()
              if w.winfo_class() == "Toplevel"
@@ -708,11 +708,11 @@ try:
     assert _del_btn, "Delete orphans button missing"
     _del_btn[0].invoke(); app.update()
     assert _shown == ["Deleted 1 of 2 orphaned file(s); "
-                      "1 could not be deleted."], \
+                      "1 could not be deleted: del-1.pdf"], \
         f"partial orphan delete misreported: {_shown}"
     # All-deleted path keeps the plain count.
     _shown.clear()
-    mf.delete_orphan_attachments = lambda paths, **k: (2, 0)
+    mf.delete_orphan_attachments = lambda paths, **k: (2, 0, [])
     app._orphan_attachments_dialog(); app.update()
     _odlg = [w for w in app.winfo_children()
              if w.winfo_class() == "Toplevel"
