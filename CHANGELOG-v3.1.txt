@@ -1,0 +1,116 @@
+MailForge Pro - Changelog
+Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
+==========================================================
+
+v3.1.0 (2026-12-31) - Orphan delete names the files that failed;
+capture script cleanup cannot be skipped
+----------------------------------------------------------------
+Implemented from the v3.1 improvement audit (A -> B -> C -> D).
+157 unit tests + ruff (bug-catching subsets) + GUI smoke with
+tab/dialog assertions (Ubuntu xvfb and Windows) in CI on
+Ubuntu/Windows/macOS x Python 3.9/3.12/3.13/3.14, now also on
+tag pushes. Data schema stays v3; v3.0 data loads unchanged.
+The feature surface is CONVERGED again after v3.1 (fifteenth
+confirmation): future cycles only on user demand,
+provider-limit changes, or Windows-acceptance findings. This
+is a small patch (smaller than v3.0), not a feature cycle. No
+High and no Medium was found in the v3.1 audit. The headliner
+is one Low, a direct sequel to the v3.0 L1 fix itself: the
+partial-delete report said how many files failed, but not
+which ones.
+
+A. CORRECTNESS - ORPHAN DELETE NAMES THE FAILED FILES +
+CAPTURE-SCRIPT FINALLY GUARD
+- L1: the v3.0 L1 fix reported "Deleted N of M orphaned
+  file(s); F could not be deleted", but the dialog is
+  destroyed before the message shows, so the user had to
+  reopen the orphan dialog and re-scan to learn which file
+  survived — and with same-named orphans in different
+  subfolders the count alone could not disambiguate them at
+  all. delete_orphan_attachments now returns
+  (deleted, failed, failed_paths), and the dialog names the
+  survivors in the message — basenames when they are unique,
+  parent folder + basename when two share a filename, capped
+  at five named entries with a "+N more" tail on a long list
+  — keeping the plain count when nothing failed. Tests first:
+  the v3.0 unit test now pins the failed paths for an
+  outside-dir path and an undeletable directory, a new v3.1
+  test pins the naming (unique basenames, duplicate
+  basenames disambiguated by folder, long-list cap), and the
+  dialog-level check in the GUI smoke test asserts the
+  message names the failed file ("...; 1 could not be
+  deleted: del-1.pdf") while the all-deleted path still
+  shows the plain count. Nothing is wrongly deleted (the
+  guard still refuses anything outside attachments/, and a
+  failed file simply stays and is re-listed).
+- L2: in tools/capture_screenshots.py the v3.0 finally ran
+  app.destroy() before shutil.rmtree(tmp) in the same block,
+  so if destroy() itself raised, the temp data dir would
+  never be removed — the cleanup v3.0 added was one
+  exception away from being skipped. The destroy is now
+  guarded in its own try/except so the rmtree always runs.
+  Re-verified with the temp-dir count check the v3.0
+  implementation used: the count before and after a full
+  capture run is unchanged (23 -> 23), and the repo tree
+  stays clean.
+
+B. HONESTY - VERIFICATION PASS FOR A
+- The v2.2-v3.0 analytics/tooltip/scrollbar unit tests and
+  the new assertions were re-run green together (157 tests);
+  the Bundle A diff touches no log_analytics,
+  _mark_progress, analytics_rate or log_row_tag line, so no
+  stored log status and no analytics history changed. The
+  L3 probe outcome is recorded here and in the
+  implementation report: the orphan and info dialogs do NOT
+  reproduce as a defect — see C. No new honesty defect was
+  found this cycle, so Bundle B is a verification pass with
+  no code diff.
+
+C. VISUAL & POLISH
+- L3: the orphan dialog (21 orphans incl. a 100+ char path)
+  and the three info dialogs (server health with a 30-entry
+  history, preflight, DNS checklist with 3 servers, 107
+  lines) were captured at 900x600 in both themes and read
+  as rendered pixels for the first time since they gained
+  bars in v2.9 — the bars render (both bars on the orphan
+  dialog, vertical on health and DNS, correctly hidden on
+  the short 4-line preflight), the long path tail stays
+  reachable, and nothing clips in either theme. All 9 tabs
+  re-captured at 900x600 in light and dark with the
+  hardened capture script and read: no visual drift since
+  v3.0. The Contacts "2 contacts" label still sits clear
+  with margin in both themes. screenshot.png refreshed
+  (Dashboard, 1024x768, light theme) — byte-identical to
+  the v3.0 capture, as expected from the same seed and no
+  UI change.
+
+D. 3.1.0 CUT
+- Version 3.1.0 everywhere, deterministic zip from the single
+  packaging script (tools/package_release.py), tag-triggered CI
+  + draft release workflow unchanged. Note for the record:
+  the v3.0.0 zip holds 35 files, not 34 as the v3.0
+  implementation report said (v3.0 adds CHANGELOG-v3.0.txt
+  to the v2.9.0 zip's 34); no shipped document claimed 34,
+  so nothing in the docs needed correcting.
+
+Deliberately NOT built (see the v3.1 audit for the reasons):
+IMAP bounce/unsubscribe processing, multi-language UI, DNS
+auto-verification, open/click tracking (never), multi-campaign
+queue, HTML editor, update checker, CLI mode, file sizes in
+the orphan dialog (the delete-or-keep decision needs the
+path, not the size), a copy-path affordance on disabled
+dialog bodies (consistent pattern across all dialogs; needs
+a key-binding simulation), a rotate_backups
+failure-reporting change (self-healing; no user-visible
+lie), ruff style sweep, changing the stored log status for
+uncertain or paused rows, adding "other" to the "Sent %"
+denominator, binding the log Time, Var or Status columns or
+any numeric column (values are short — checked, no clip),
+measuring real font widths in cell_text_fits (deliberately
+kept approximation), a double-click log-row detail view,
+hiding the bars before first layout to remove the one-frame
+flash (cosmetic, risks the bar never appearing), changing
+the backup listbox height (5 of 7 by design, newest first).
+
+Still unverified on a real Windows PC: live SMTP send and the
+Windows DPAPI password round-trip (WINDOWS-ACCEPTANCE.md).
