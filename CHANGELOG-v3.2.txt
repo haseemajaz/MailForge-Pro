@@ -1,0 +1,117 @@
+MailForge Pro - Changelog
+Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
+==========================================================
+
+v3.2.0 (2027-01-02) - Merge/segment reports name the skipped
+counts; health dialog notes the 50-entry cap
+----------------------------------------------------------------
+Implemented from the v3.2 improvement audit (A -> B -> C -> D).
+158 unit tests + ruff (bug-catching subsets) + GUI smoke with
+tab/dialog assertions (Ubuntu xvfb and Windows) in CI on
+Ubuntu/Windows/macOS x Python 3.9/3.12/3.13/3.14, now also on
+tag pushes. Data schema stays v3; v3.1 data loads unchanged.
+The feature surface is CONVERGED again after v3.2 (sixteenth
+confirmation): future cycles only on user demand,
+provider-limit changes, or Windows-acceptance findings. This
+is a small patch (smaller than v3.1), not a feature cycle. No
+High and no Medium was found in the v3.2 audit. The headliner
+is one Low, in the same honesty lineage as v3.0 L1 and v3.1
+L1: the last two count-only reports where the skipped number
+was not derivable from the message.
+
+A. CORRECTNESS - MERGE/SEGMENT NAME THE SKIPPED COUNT +
+HEALTH-HISTORY CAP NOTE
+- L1: the merge dialog said "Merged N new contacts ...
+  (duplicates skipped, source list kept)" without saying
+  how many duplicates, and the segment dialog said
+  "created with N contacts" without saying how many of the
+  original list did not match. Nothing was lost in either
+  case (originals kept, duplicates stay in the source
+  list), but the remainder was unquantified on a
+  confirmation the user reads as the record of what
+  happened. The merge message now names the count —
+  "(1 duplicate(s) skipped, source list kept)" — and the
+  segment message reads "created with N of M contacts".
+  The count is genuine duplicates only: a new helper,
+  count_duplicate_contacts, counts incoming rows whose
+  non-empty email is already in the target list
+  (case-insensitive); empty-email rows are skipped by
+  merge_contacts but are not duplicates, and the test pins
+  that definition. Tests first: a new unit test pins the
+  helper (one genuine duplicate, one empty-email row, one
+  new contact -> added 1, duplicates 1) and the GUI smoke
+  test asserts both dialog messages verbatim.
+- L2: record_server_health caps the per-server history at
+  50 entries (del hist[:-50]), but the health dialog
+  rendered every stored entry with no indication older
+  entries were dropped. When the stored history is at the
+  cap the dialog now opens with "Showing the latest 50
+  entries — older history is not kept.", mirroring the log
+  view's "newest 2,000" note; the note is absent on a
+  short history. Asserted both ways in the GUI smoke test
+  (50 entries -> note present, 30 entries -> absent).
+
+B. HONESTY - VERIFICATION PASS FOR A
+- The v2.2-v3.1 analytics/tooltip/scrollbar unit tests and
+  the new assertions were re-run green together (158
+  tests); the Bundle A diff touches no log_analytics,
+  _mark_progress, analytics_rate or log_row_tag line, so no
+  stored log status and no analytics history changed. The
+  L3 probe outcome is recorded here and in the
+  implementation report: the template-preview and
+  template-editor dialogs do NOT reproduce as a defect —
+  see C. No new honesty defect was found this cycle, so
+  Bundle B is a verification pass with no code diff.
+
+C. VISUAL & POLISH
+- L3: the template-preview dialog (30-line body plus a
+  120-char unbroken token, long subject) and the
+  template-editor dialog were captured at 900x600 in both
+  themes and read as rendered pixels for the first time
+  since they gained bars in v2.8 — the vertical bars
+  render on both dialogs in both themes, the long body
+  scrolls, the long subject wraps in the preview, and
+  nothing clips in either theme. One probe-script catch,
+  fixed openly: the first version called
+  app._edit_template() directly and hung, because
+  TemplateDialog ends with grab_set() + wait_window() —
+  the capture now runs from a scheduled callback inside
+  the modal event loop, which then destroys the dialog.
+  All 9 tabs re-captured at 900x600 in light and dark
+  with the hardened capture script and read: no visual
+  drift since v3.1. screenshot.png refreshed (Dashboard,
+  1024x768, light theme) — byte-identical to the v3.0 /
+  v3.1 capture (md5 1174dc90...35aa), as expected from the
+  same seed and no UI change, so Bundle C has no file
+  diff to commit.
+
+D. 3.2.0 CUT
+- Version 3.2.0 everywhere, deterministic zip from the single
+  packaging script (tools/package_release.py), tag-triggered CI
+  + draft release workflow unchanged.
+
+Deliberately NOT built (see the v3.2 audit for the reasons):
+IMAP bounce/unsubscribe processing, multi-language UI, DNS
+auto-verification, open/click tracking (never), multi-campaign
+queue, HTML editor, update checker, CLI mode, file sizes in
+the orphan dialog (the delete-or-keep decision needs the
+path, not the size), a copy-path affordance on disabled
+dialog bodies (consistent pattern across all dialogs; needs
+a key-binding simulation), a rotate_backups
+failure-reporting change (self-healing; no user-visible
+lie), ruff style sweep, changing the stored log status for
+uncertain or paused rows, adding "other" to the "Sent %"
+denominator, binding the log Time, Var or Status columns or
+any numeric column (values are short — checked, no clip),
+measuring real font widths in cell_text_fits (deliberately
+kept approximation), a double-click log-row detail view,
+hiding the bars before first layout to remove the one-frame
+flash (cosmetic, risks the bar never appearing), changing
+the backup listbox height (5 of 7 by design, newest first),
+sizing the preflight dialog body to content (risks clipping
+on longer content), a parent for the orphan partial-delete
+messagebox (unconfirmed, Windows-only — left for the
+Windows-acceptance run).
+
+Still unverified on a real Windows PC: live SMTP send and the
+Windows DPAPI password round-trip (WINDOWS-ACCEPTANCE.md).
