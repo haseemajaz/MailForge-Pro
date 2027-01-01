@@ -764,6 +764,80 @@ app.refresh_all(); app.update()
 app.srv_tree.selection_set(app.srv_tree.get_children("")[0])
 app.update()
 _check_info_dialog(app._server_health, "Health —", "No health history yet.")
+# v3.2 L2: the health dialog says the history is capped at 50
+# when it is full, and says nothing about a cap when short.
+def _health_body_text():
+    app._server_health(); app.update()
+    _dlg = [w for w in app.winfo_children()
+            if w.winfo_class() == "Toplevel"
+            and w.title().startswith("Health —")]
+    assert _dlg, "health dialog did not open"
+    _body = _find_text(_dlg[0])
+    assert _body is not None, "no body Text in health dialog"
+    _text = _body.get("1.0", "end")
+    _dlg[0].destroy(); app.update()
+    return _text
+app.store.data["servers"][0]["health"] = [
+    dict(time="2026-12-23 00:00", ok=True, error="") for _ in range(50)]
+app.refresh_all(); app.update()
+app.srv_tree.selection_set(app.srv_tree.get_children("")[0])
+app.update()
+assert "latest 50 entries" in _health_body_text(), \
+    "health dialog does not say the history is capped at 50"
+app.store.data["servers"][0]["health"] = [
+    dict(time="2026-12-23 00:00", ok=True, error="") for _ in range(30)]
+app.refresh_all(); app.update()
+app.srv_tree.selection_set(app.srv_tree.get_children("")[0])
+app.update()
+assert "latest 50 entries" not in _health_body_text(), \
+    "health dialog claims a cap on a short history"
+# v3.2 L1 (dialog level): merge and segment reports name the
+# skipped count. Seed two contacts in Friends, one tagged vip.
+app.store.data["lists"][0]["contacts"] = [
+    dict(email="a@example.com", name="A", tags="vip"),
+    dict(email="b@example.com", name="B", tags="beta")]
+app.refresh_all(); app.update()
+app.list_var.set("Friends")
+_shown = []
+_real_info = mf.messagebox.showinfo
+_real_askstring = mf.simpledialog.askstring
+mf.messagebox.showinfo = lambda *a, **k: _shown.append(a[1])
+mf.simpledialog.askstring = lambda *a, **k: "vip"
+try:
+    app._segment_by_tag(); app.update()
+    assert _shown == ["Segment 'Friends [vip]' created with 1 of 2 "
+                      "contacts. Original list kept."], \
+        f"segment misreported: {_shown}"
+    # Merge from a second list holding one genuine duplicate,
+    # one empty-email row and one new contact.
+    app.store.data["lists"].append(dict(
+        id="l2", name="Others", contacts=[
+            dict(email="A@example.com", name="A2"),
+            dict(email="", name="Blank"),
+            dict(email="c@example.com", name="C")]))
+    app.refresh_all(); app.update()
+    app.list_var.set("Friends")
+    _shown.clear()
+    app._merge_list(); app.update()
+    _mdlg = [w for w in app.winfo_children()
+             if w.winfo_class() == "Toplevel"
+             and w.title() == "Merge list in"]
+    assert _mdlg, "merge dialog did not open"
+    _cb = [w for w in _mdlg[0].winfo_children()
+           if w.winfo_class() == "TCombobox"]
+    assert _cb, "no source combobox in merge dialog"
+    _cb[0].set("Others")
+    _mbtn = [w for w in _mdlg[0].winfo_children()
+             if w.winfo_class() == "TButton"
+             and w.cget("text") == "Merge"]
+    assert _mbtn, "Merge button missing"
+    _mbtn[0].invoke(); app.update()
+    assert _shown == ["Merged 1 new contacts from 'Others' into "
+                      "'Friends' (1 duplicate(s) skipped, source "
+                      "list kept)."], f"merge misreported: {_shown}"
+finally:
+    mf.messagebox.showinfo = _real_info
+    mf.simpledialog.askstring = _real_askstring
 # Preflight opens from the seeded campaign inputs.
 _check_info_dialog(app._show_preflight, "Preflight checklist",
                    "All checks passed.")

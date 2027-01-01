@@ -630,6 +630,23 @@ class TestRetentionAndData(TempStoreCase):
         self.assertEqual(len(mf.segment_contacts(a, tag="vip")), 1)
         self.assertEqual(len(mf.segment_contacts(a, country="pk")), 1)
 
+    def test_v3_2_merge_counts_genuine_duplicates_only(self):
+        # v3.2 L1: the merge report names the duplicate count,
+        # and only genuine duplicates count — an incoming row
+        # with an empty email is skipped by merge_contacts but
+        # is not a duplicate.
+        a = [dict(email="a@example.com"),
+             dict(email="b@example.com")]
+        incoming = [dict(email="A@example.com"),
+                    dict(email=""),
+                    dict(email="c@example.com")]
+        merged, added = mf.merge_contacts(a, incoming)
+        self.assertEqual((len(merged), added), (3, 1))
+        self.assertEqual(mf.count_duplicate_contacts(a, incoming), 1)
+        # No duplicates at all: zero, not the empty-email rows.
+        self.assertEqual(mf.count_duplicate_contacts(
+            a, [dict(email=""), dict(email="d@example.com")]), 0)
+
 
 
 def make_worker_app(store=None):

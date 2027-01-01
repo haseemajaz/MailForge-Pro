@@ -2521,6 +2521,15 @@ def merge_contacts(existing, incoming):
             seen.add(email); merged.append(contact); added += 1
     return merged, added
 
+def count_duplicate_contacts(existing, incoming):
+    """Genuine duplicates in incoming: a non-empty email already
+    in existing (case-insensitive). Empty-email rows are skipped
+    by merge_contacts but are not duplicates (v3.2 L1)."""
+    seen = {str(c.get("email", "")).strip().lower()
+            for c in existing if str(c.get("email", "")).strip()}
+    return sum(1 for c in incoming
+               if str(c.get("email", "")).strip().lower() in seen)
+
 def segment_contacts(contacts, tag="", country="", domain=""):
     """Filter contacts into a segment by tag/country/domain."""
     out = []
@@ -4917,6 +4926,12 @@ class App(tk.Tk if tk is not None else object):
             f"{h.get('time','')}  {'OK' if h.get('ok') else 'FAIL'}  "
             f"{h.get('error','')}" for h in reversed(hist)) or \
             "No health history yet — test the connection or send."
+        if len(hist) >= 50:
+            # v3.2 L2: the history is capped at 50
+            # (record_server_health), so say so when full —
+            # mirroring the log view's "newest 2,000" note.
+            text = ("Showing the latest 50 entries — older history "
+                    "is not kept.\n" + text)
         dlg = tk.Toplevel(self); dlg.title(f"Health — {s.get('name','')}")
         dlg.configure(background=self._palette["bg"])
         body_frame = ttk.Frame(dlg)
@@ -5306,8 +5321,8 @@ class App(tk.Tk if tk is not None else object):
             contacts=copy.deepcopy(kept)))
         self.store.save(); self.list_var.set(name); self.refresh_all()
         messagebox.showinfo(
-            APP_NAME, f"Segment '{name}' created with {len(kept)} "
-            "contacts. Original list kept.")
+            APP_NAME, f"Segment '{name}' created with {len(kept)} of "
+            f"{len(lst['contacts'])} contacts. Original list kept.")
 
     def _merge_list(self):
         if not self._guard_not_sending("merge lists"):
@@ -5327,6 +5342,8 @@ class App(tk.Tk if tk is not None else object):
                      width=40).pack(padx=8, pady=4)
         def do_merge():
             src = next(x for x in others if x["name"] == var.get())
+            duplicates = count_duplicate_contacts(
+                lst["contacts"], src["contacts"])
             merged, added = merge_contacts(
                 lst["contacts"], copy.deepcopy(src["contacts"]))
             lst["contacts"] = merged
@@ -5334,7 +5351,8 @@ class App(tk.Tk if tk is not None else object):
             messagebox.showinfo(
                 APP_NAME, f"Merged {added} new contacts from "
                 f"'{src['name']}' into '{lst['name']}' "
-                "(duplicates skipped, source list kept).")
+                f"({duplicates} duplicate(s) skipped, source list "
+                "kept).")
         ttk.Button(dlg, text="Merge", style="Primary.TButton",
                    command=do_merge).pack(pady=8)
         self._setup_dialog(dlg)
